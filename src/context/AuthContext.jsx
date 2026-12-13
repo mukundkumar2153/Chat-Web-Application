@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import {
-  generateIdentityKeyPair, storePrivateKey, getPrivateKey, hasPrivateKey, clearKeyCache,
+  generateIdentityKeyPair, storePrivateKey, getPrivateKey, hasPrivateKey, clearKeyCache, derivePublicKeyFromSecret,
 } from '../lib/crypto'
 
 const AuthContext = createContext({})
@@ -64,7 +64,12 @@ export function AuthProvider({ children }) {
         setEncryptionStatus('ready')
       }
     } else if (hasPrivateKey(userId)) {
-      setEncryptionStatus('ready')
+      const localPub = derivePublicKeyFromSecret(getPrivateKey(userId))
+      if (localPub === profileData.public_key) {
+        setEncryptionStatus('ready')
+      } else {
+        setEncryptionStatus('missing-local-key')
+      }
     } else {
       setEncryptionStatus('missing-local-key')
     }
@@ -78,6 +83,7 @@ export function AuthProvider({ children }) {
    */
   async function resetEncryptionKeys() {
     if (!user) return
+    clearKeyCache()
     const { publicKey, secretKey } = generateIdentityKeyPair()
     storePrivateKey(user.id, secretKey)
     const { error } = await supabase.from('profiles').update({ public_key: publicKey }).eq('id', user.id)

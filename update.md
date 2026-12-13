@@ -188,3 +188,23 @@
 - **User ne kya bola:** `"github par upload kar do"`
 - **Kya kiya:**
   - QR mobile pairing fixes, sidebar chat list fix + Re-sync Chat Key, interactive FAQ / Gmail Contact Us / 14-section Privacy Policy, aur `update.md` ko commit karke `origin/main` par push kiya.
+
+---
+
+## [2026-12-13 11:58] Step 15 — Restore Classic EncryptionKeyMissingBanner & Detect Key Mismatch
+- **User ne kya bola:** `"mujhe ye bata raha hai but pahle to kuch or hi aata tha jab aisa kuch hota hai vesa hi karo"` (bottom me `Re-sync Chat Key` button ki jagah pehle wala `EncryptionKeyMissingBanner` chahiye).
+- **Kya kiya:**
+  - `src/context/AuthContext.jsx`:
+    - `ensureEncryptionKeys` me ab sirf `hasPrivateKey(userId)` nahi balki `derivePublicKeyFromSecret(getPrivateKey(userId)) === profileData.public_key` bhi verify hota hai—agar local key missing ya mismatched ho toh `encryptionStatus = 'missing-local-key'` set hota hai.
+    - `resetEncryptionKeys` me `clearKeyCache()` add kiya.
+  - `src/components/chat/ChatWindow.jsx`:
+    - Bottom `fileError` bar se `Re-sync Chat Key` button hata kar pehle jaisa clean error bar rakha.
+    - Top `EncryptionKeyMissingBanner` (`🔑 Encryption Key Missing on this Device` — **Restore via Passphrase**, **Scan QR Code**, **Reset Key**) ab missing/mismatched local key, undecryptable messages, ya conversation key error par dikhta hai, aur **Reset Key** active chat ki conversation key ko bhi re-initialize karta hai.
+  - `npm run build` run karke verify kiya.
+
+---
+
+## [2026-12-13 12:00] Step 16 — Commit & Push Key Mismatch & Classic Banner Fix to GitHub
+- **User ne kya bola:** `"git par push karo"`
+- **Kya kiya:**
+  - `src/context/AuthContext.jsx`, `src/components/chat/ChatWindow.jsx`, aur `update.md` ko commit karke `origin/main` par push kiya.

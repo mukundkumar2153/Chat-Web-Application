@@ -42,7 +42,7 @@ function EncryptionBanner() {
   )
 }
 
-function EncryptionKeyMissingBanner({ userId, onReset }) {
+function EncryptionKeyMissingBanner({ userId, onReset, onReinitConv }) {
   const [showPassphraseModal, setShowPassphraseModal] = useState(false)
   const [showQRScanModal, setShowQRScanModal] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -50,7 +50,8 @@ function EncryptionKeyMissingBanner({ userId, onReset }) {
   async function handleReset() {
     if (!window.confirm('Resetting encryption key will allow sending new messages, but old messages will stay unreadable. Continue?')) return
     setResetting(true)
-    await onReset()
+    const res = await onReset()
+    if (!res?.error && onReinitConv) await onReinitConv()
     setResetting(false)
     window.location.reload()
   }
@@ -601,8 +602,14 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
 
       <div className="messages-area">
         <EncryptionBanner />
-        {encryptionStatus === 'missing-local-key' && (
-          <EncryptionKeyMissingBanner userId={user?.id} onReset={resetEncryptionKeys} />
+        {(encryptionStatus === 'missing-local-key' ||
+          messages.some(m => m._decryptFailed) ||
+          fileError.toLowerCase().includes('encryption key')) && (
+          <EncryptionKeyMissingBanner
+            userId={user?.id}
+            onReset={resetEncryptionKeys}
+            onReinitConv={() => reinitializeConversationKey(conv.id)}
+          />
         )}
         {grouped.map((item, i) => {
           if (item.type === 'date') return <DateDivider key={`date-${i}`} date={item.date} />
@@ -650,25 +657,8 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
       )}
 
       {fileError && (
-        <div className="upload-progress-bar" style={{ color: 'var(--danger)', justifyContent: 'space-between' }}>
-          <span>{fileError}</span>
-          {encryptionStatus === 'ready' && fileError.toLowerCase().includes('encryption key') && (
-            <button
-              type="button"
-              onClick={async () => {
-                const { error } = await reinitializeConversationKey(conv.id)
-                if (error) setFileError(error.message)
-                else setFileError('')
-              }}
-              style={{
-                padding: '4px 10px', borderRadius: 6, border: 'none',
-                background: 'var(--accent)', color: 'white', fontSize: 12,
-                fontWeight: 600, cursor: 'pointer', flexShrink: 0,
-              }}
-            >
-              Re-sync Chat Key
-            </button>
-          )}
+        <div className="upload-progress-bar" style={{ color: 'var(--danger)' }}>
+          {fileError}
         </div>
       )}
 
