@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
-import { QrCode, Shield, CheckCircle2, X, RefreshCw, Smartphone, AlertCircle } from 'lucide-react'
+import { QrCode, Shield, CheckCircle2, X, RefreshCw, Smartphone, AlertCircle, Copy, Check } from 'lucide-react'
 import QRCode from 'qrcode'
-import { startPrimaryQRSession } from '../../lib/qrLinking'
+import { startPrimaryQRSession, QR_EXPIRY_SECONDS } from '../../lib/qrLinking'
 import { useAuth } from '../../context/AuthContext'
 
 export default function QRLinkModal({ user: userProp, profile: profileProp, onClose }) {
@@ -9,8 +9,10 @@ export default function QRLinkModal({ user: userProp, profile: profileProp, onCl
   const user = userProp || ctxUser
   const profile = profileProp || ctxProfile
 
-  const [timeLeft, setTimeLeft] = useState(60)
+  const [timeLeft, setTimeLeft] = useState(QR_EXPIRY_SECONDS)
   const [status, setStatus] = useState('waiting') // 'waiting' | 'requesting' | 'linked' | 'error'
+  const [qrData, setQrData] = useState('')
+  const [copied, setCopied] = useState(false)
   const [pendingRequest, setPendingRequest] = useState(null)
   const [linkedDeviceName, setLinkedDeviceName] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
@@ -43,24 +45,27 @@ export default function QRLinkModal({ user: userProp, profile: profileProp, onCl
     })
 
     sessionRef.current = session
-    setTimeLeft(60)
+    setQrData(session.qrData)
+    setTimeLeft(QR_EXPIRY_SECONDS)
     setStatus('waiting')
-
-    if (canvasRef.current) {
-      QRCode.toCanvas(
-        canvasRef.current,
-        typeof session.qrData === 'string' ? session.qrData : JSON.stringify(session.qrData),
-        {
-          width: 230,
-          margin: 2,
-          color: { dark: '#000000', light: '#FFFFFF' },
-        }
-      ).catch(err => console.error('QR rendering error:', err))
-    }
   }
 
+  // Draw QR whenever canvas is mounted and qrData updates
   useEffect(() => {
-    if (!user?.id) return
+    if (status !== 'waiting' || !qrData || !canvasRef.current) return
+    QRCode.toCanvas(
+      canvasRef.current,
+      qrData,
+      {
+        width: 230,
+        margin: 2,
+        color: { dark: '#000000', light: '#FFFFFF' },
+      }
+    ).catch(err => console.error('QR rendering error:', err))
+  }, [status, qrData])
+
+  useEffect(() => {
+    if (!user?.id || !profile) return
     initSession()
 
     const timer = setInterval(() => {
@@ -88,6 +93,14 @@ export default function QRLinkModal({ user: userProp, profile: profileProp, onCl
     await pendingRequest.reject()
     setPendingRequest(null)
     initSession()
+  }
+
+  function handleCopyCode() {
+    if (!qrData) return
+    navigator.clipboard.writeText(qrData).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    }).catch(() => {})
   }
 
   return (
@@ -181,13 +194,29 @@ export default function QRLinkModal({ user: userProp, profile: profileProp, onCl
               Open WaveChat on your second phone or computer and select <strong style={{ color: 'var(--text-primary)' }}>"Link Device via QR Code"</strong>.
             </div>
 
-            <div style={{
-              display: 'inline-flex', alignItems: 'center', gap: 8,
-              background: 'var(--bg-secondary)', padding: '6px 14px', borderRadius: 20,
-              fontSize: 12, color: 'var(--text-muted)'
-            }}>
-              <Shield size={14} color="var(--accent)" />
-              <span>Expires in {timeLeft} seconds • End-to-end encrypted</span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{
+                display: 'inline-flex', alignItems: 'center', gap: 8,
+                background: 'var(--bg-secondary)', padding: '6px 14px', borderRadius: 20,
+                fontSize: 12, color: 'var(--text-muted)'
+              }}>
+                <Shield size={14} color="var(--accent)" />
+                <span>Expires in {timeLeft}s • E2EE</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCopyCode}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 6,
+                  background: 'var(--bg-elevated)', border: '1px solid var(--border)',
+                  padding: '6px 12px', borderRadius: 20, fontSize: 12,
+                  color: 'var(--text-primary)', cursor: 'pointer',
+                }}
+              >
+                {copied ? <Check size={13} color="var(--online)" /> : <Copy size={13} />}
+                {copied ? 'Copied!' : 'Copy Pairing Code'}
+              </button>
             </div>
           </>
         )}

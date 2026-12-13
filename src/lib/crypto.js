@@ -66,6 +66,12 @@ export function isValidSecretKey(secretKeyBase64) {
   }
 }
 
+export function derivePublicKeyFromSecret(secretKeyBase64) {
+  const secretBytes = decodeBase64(secretKeyBase64)
+  const kp = nacl.box.keyPair.fromSecretKey(secretBytes)
+  return encodeBase64(kp.publicKey)
+}
+
 export function getPrivateKey(userId) {
   const val = localStorage.getItem(PRIVATE_KEY_STORAGE_PREFIX + userId)
   return isValidSecretKey(val) ? val : null

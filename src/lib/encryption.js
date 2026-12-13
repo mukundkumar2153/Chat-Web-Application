@@ -40,7 +40,9 @@ export async function createAndDistributeConversationKey({ conversationId, membe
   }
 
   if (rows.length) {
-    const { error: insErr } = await supabase.from('conversation_keys').insert(rows)
+    const { error: insErr } = await supabase
+      .from('conversation_keys')
+      .upsert(rows, { onConflict: 'conversation_id,user_id' })
     if (insErr) throw insErr
   }
 

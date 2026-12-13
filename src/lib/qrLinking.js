@@ -1,6 +1,6 @@
 import { supabase } from './supabase'
 import {
-  getPrivateKey, storePrivateKey, isValidSecretKey,
+  getPrivateKey, storePrivateKey, isValidSecretKey, derivePublicKeyFromSecret,
   generateIdentityKeyPair, wrapKeyForMember, unwrapKeyForMe,
 } from './crypto'
 
@@ -11,15 +11,54 @@ function generateSessionId() {
   return `qr_${hex}`
 }
 
+export const QR_EXPIRY_SECONDS = 180
+
+function encodeQrPayload(payloadObj) {
+  const json = JSON.stringify(payloadObj)
+  const host = typeof window !== 'undefined' ? window.location.hostname : ''
+  const isLocalhost = !host || host === 'localhost' || host === '127.0.0.1'
+  if (isLocalhost) return json
+
+  // Encode as clickable URL so native Phone Camera / Google Lens opens WaveChat directly
+  const bytes = new TextEncoder().encode(json)
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+  const b64url = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return `${window.location.origin}/login?qr=${b64url}`
+}
+
+function decodeQrPayload(qrDataString) {
+  if (qrDataString && typeof qrDataString === 'object') return qrDataString
+  const raw = String(qrDataString || '').trim()
+  if (!raw) throw new Error('Empty QR payload')
+
+  // Support clickable URL format (?qr=<base64url>)
+  if (raw.startsWith('http://') || raw.startsWith('https://') || raw.includes('?qr=')) {
+    const url = new URL(raw, window.location.origin)
+    const qrParam = url.searchParams.get('qr')
+    if (!qrParam) throw new Error('QR URL is missing pairing data')
+    const b64 = qrParam.replace(/-/g, '+').replace(/_/g, '/')
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4))
+    const bin = atob(b64 + pad)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return JSON.parse(new TextDecoder().decode(bytes))
+  }
+
+  return JSON.parse(raw)
+}
+
 /**
  * Primary device starts a QR linking session.
  * Subscribes to a temporary realtime channel and awaits explicit user approval before transferring keys.
  */
 export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDeviceLinked, onError }) {
   const sessionId = generateSessionId()
-  const expiresAt = Date.now() + 60_000
+  const expiresAt = Date.now() + QR_EXPIRY_SECONDS * 1000
   const primarySecretKey = getPrivateKey(user.id)
-  const primaryPublicKey = profile?.public_key
+  const primaryPublicKey = primarySecretKey
+    ? derivePublicKeyFromSecret(primarySecretKey)
+    : profile?.public_key
 
   if (!primarySecretKey || !primaryPublicKey) {
     onError?.(new Error('Encryption identity is missing on this device.'))
@@ -43,7 +82,12 @@ export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDevice
       const approve = async () => {
         let sessionTokens = null
         if (needsSession) {
-          const { data } = await supabase.auth.getSession()
+          let { data } = await supabase.auth.getSession()
+          const expiresAtSec = data?.session?.expires_at || 0
+          if (expiresAtSec && expiresAtSec * 1000 - Date.now() < 60_000) {
+            const refreshed = await supabase.auth.refreshSession()
+            if (refreshed.data?.session) data = refreshed.data
+          }
           if (data?.session?.access_token && data?.session?.refresh_token) {
             sessionTokens = {
               access_token: data.session.access_token,
@@ -64,7 +108,7 @@ export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDevice
           mySecretKeyBase64: primarySecretKey,
         })
 
-        await channel.send({
+        const sendRes = await channel.send({
           type: 'broadcast',
           event: 'approve-link',
           payload: {
@@ -73,6 +117,9 @@ export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDevice
             primaryPublicKey,
           },
         })
+        if (sendRes !== 'ok') {
+          throw new Error('Failed to broadcast approval over realtime channel')
+        }
 
         try {
           await supabase.from('linked_devices').upsert({
@@ -105,10 +152,9 @@ export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDevice
   return {
     sessionId,
     expiresAt,
-    qrData: JSON.stringify({
+    qrData: encodeQrPayload({
       sessionId,
       userId: user.id,
-      displayName: profile?.display_name || user.email || 'WaveChat User',
       expiresAt,
     }),
     cleanup: () => supabase.removeChannel(channel),
@@ -121,7 +167,7 @@ export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDevice
 export function scanAndConnectDevice({ qrDataString, deviceName, needsSession = false, onSuccess, onError }) {
   let parsed
   try {
-    parsed = typeof qrDataString === 'string' ? JSON.parse(qrDataString) : qrDataString
+    parsed = decodeQrPayload(qrDataString)
   } catch {
     onError?.(new Error('Invalid QR code scanned'))
     return () => {}
@@ -231,7 +277,7 @@ export function scanAndConnectDevice({ qrDataString, deviceName, needsSession = 
     })
     .subscribe(async (status) => {
       if (status === 'SUBSCRIBED') {
-        await channel.send({
+        const res = await channel.send({
           type: 'broadcast',
           event: 'request-link',
           payload: {
@@ -241,6 +287,11 @@ export function scanAndConnectDevice({ qrDataString, deviceName, needsSession = 
             needsSession,
           },
         })
+        if (res !== 'ok') {
+          finishError(new Error('Failed to send pairing request over realtime channel.'))
+        }
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        finishError(new Error('Realtime connection failed while pairing. Check your internet connection and try again.'))
       }
     })
 

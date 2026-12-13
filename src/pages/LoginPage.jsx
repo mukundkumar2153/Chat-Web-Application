@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { Waves, Mail, Lock, Eye, EyeOff, RefreshCw, AlertCircle, UserPlus, LogIn, KeyRound, CheckCircle, QrCode } from 'lucide-react'
 import QRScanModal from '../components/chat/QRScanModal'
@@ -78,6 +78,8 @@ function OtpInputs({ otp, setOtp, otpRefs, onComplete }) {
 
 export default function LoginPage() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const initialQrParam = searchParams.get('qr')
   const [step, setStep] = useState('login')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -92,7 +94,8 @@ export default function LoginPage() {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [resendTimer, setResendTimer] = useState(0)
-  const [showQRScan, setShowQRScan] = useState(false)
+  const [showQRScan, setShowQRScan] = useState(() => !!initialQrParam)
+  const [initialQrUrl, setInitialQrUrl] = useState(() => initialQrParam ? window.location.href : null)
   const otpRefs = useRef([])
 
   function startResendTimer() {
@@ -443,7 +446,12 @@ export default function LoginPage() {
       {showQRScan && (
         <QRScanModal
           needsSession={true}
-          onClose={() => setShowQRScan(false)}
+          initialQrData={initialQrUrl}
+          onClose={() => {
+            setShowQRScan(false)
+            setInitialQrUrl(null)
+            if (searchParams.has('qr')) setSearchParams({}, { replace: true })
+          }}
           onSuccess={() => navigate('/')}
         />
       )}

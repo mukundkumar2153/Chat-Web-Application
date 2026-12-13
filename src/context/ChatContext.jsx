@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useState, useCallback, useRef } f
 import { supabase } from '../lib/supabase'
 import { useAuth } from './AuthContext'
 import { encryptText, decryptText } from '../lib/crypto'
-import { getConversationKey, batchLoadConversationKeys } from '../lib/encryption'
+import { getConversationKey, batchLoadConversationKeys, createAndDistributeConversationKey } from '../lib/encryption'
 import { encryptAndUploadFile } from '../lib/media'
 import { getRestoredMessagesMap } from '../lib/localBackupCache'
 
@@ -115,13 +115,12 @@ export function ChatProvider({ children }) {
     setLoadingConvos(true)
 
     try {
-      const { data: memberships } = await supabase
+      const { data: memberships, error: memErr } = await supabase
         .from('conversation_members')
         .select(`
           conversation_id,
           pinned,
           last_read_at,
-          cleared_at,
           conversations (
             id, name, is_group, group_avatar_url, created_at
           )
@@ -129,13 +128,35 @@ export function ChatProvider({ children }) {
         .eq('user_id', user.id)
         .order('created_at', { foreignTable: 'conversations', ascending: false })
 
+      if (memErr) {
+        console.error('Error fetching conversations:', memErr)
+        setLoadingConvos(false)
+        return
+      }
+
       if (!memberships?.length) {
         setConversations([])
         setLoadingConvos(false)
         return
       }
 
-      const validMemberships = memberships.filter(cm => cm.conversations?.id)
+      // Optional cleared_at lookup (kept separate so missing column never breaks chat list)
+      let clearedAtMap = {}
+      try {
+        const { data: clearedRows } = await supabase
+          .from('conversation_members')
+          .select('conversation_id, cleared_at')
+          .eq('user_id', user.id)
+        if (clearedRows) {
+          clearedAtMap = Object.fromEntries(clearedRows.map(r => [r.conversation_id, r.cleared_at]))
+        }
+      } catch {
+        // cleared_at column optional
+      }
+
+      const validMemberships = memberships
+        .filter(cm => cm.conversations?.id)
+        .map(cm => ({ ...cm, cleared_at: clearedAtMap[cm.conversation_id] || null }))
       const convIds = validMemberships.map(cm => cm.conversations.id)
 
       // 1. Batch-fetch all members across user's conversations (for 1:1 other_user + group members_count)
@@ -563,6 +584,30 @@ export function ChatProvider({ children }) {
     fetchConversations()
   }, [user, fetchConversations])
 
+  const reinitializeConversationKey = useCallback(async (conversationId) => {
+    if (!user?.id || !conversationId) return { error: new Error('Missing user or conversation') }
+    try {
+      const { data: members, error: memErr } = await supabase
+        .from('conversation_members')
+        .select('user_id')
+        .eq('conversation_id', conversationId)
+      if (memErr) throw memErr
+
+      const memberUserIds = (members || []).map(m => m.user_id)
+      if (!memberUserIds.includes(user.id)) memberUserIds.push(user.id)
+
+      await createAndDistributeConversationKey({
+        conversationId,
+        memberUserIds,
+        myUserId: user.id,
+      })
+      await fetchConversations()
+      return { error: null }
+    } catch (error) {
+      return { error }
+    }
+  }, [user, fetchConversations])
+
   // ---------- realtime (active conversation) ----------
 
   useEffect(() => {
@@ -750,6 +795,7 @@ export function ChatProvider({ children }) {
       toggleStarMessage,
       markAllAsRead,
       deleteConversations,
+      reinitializeConversationKey,
       sendTypingIndicator,
     }}>
       {children}

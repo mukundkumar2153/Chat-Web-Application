@@ -289,7 +289,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
   const {
     activeConversation, messages, typingUsers, sendMessage, sendMediaMessage,
     deleteMessage, reactToMessage, toggleStarMessage, sendTypingIndicator, onlineUsers, uploadProgress,
-    otherUserLastReadAt, blockedByMeIds, blockedMeIds,
+    otherUserLastReadAt, blockedByMeIds, blockedMeIds, reinitializeConversationKey,
   } = useChat()
   const { startCall } = useCall()
   // read receipt settings — stored in localStorage and updated when settings change
@@ -650,8 +650,25 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
       )}
 
       {fileError && (
-        <div className="upload-progress-bar" style={{ color: 'var(--danger)' }}>
-          {fileError}
+        <div className="upload-progress-bar" style={{ color: 'var(--danger)', justifyContent: 'space-between' }}>
+          <span>{fileError}</span>
+          {encryptionStatus === 'ready' && fileError.toLowerCase().includes('encryption key') && (
+            <button
+              type="button"
+              onClick={async () => {
+                const { error } = await reinitializeConversationKey(conv.id)
+                if (error) setFileError(error.message)
+                else setFileError('')
+              }}
+              style={{
+                padding: '4px 10px', borderRadius: 6, border: 'none',
+                background: 'var(--accent)', color: 'white', fontSize: 12,
+                fontWeight: 600, cursor: 'pointer', flexShrink: 0,
+              }}
+            >
+              Re-sync Chat Key
+            </button>
+          )}
         </div>
       )}
 

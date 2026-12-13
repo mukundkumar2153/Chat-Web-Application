@@ -2428,3 +2428,27 @@ button, .icon-btn, .send-btn, .tab-btn, .conv-item, .attach-menu-item, .reaction
     z-index: 200;
   }
 }
+
+@media print {
+  .sidebar,
+  .settings-header .icon-btn,
+  .search-input-wrap {
+    display: none !important;
+  }
+  .app-layout,
+  .main-content,
+  .settings-page,
+  .settings-body {
+    position: static !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    display: block !important;
+  }
+  .settings-section {
+    break-inside: avoid;
+    margin-bottom: 12px;
+  }
+}

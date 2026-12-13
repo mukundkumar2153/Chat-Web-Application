@@ -13,6 +13,7 @@ import { isAppLockEnabled } from '../../lib/appLock'
 import Avatar from '../ui/Avatar'
 import PassphraseSetupModal from './PassphraseSetupModal'
 import QRLinkModal from './QRLinkModal'
+import { FaqView, ContactUsView, PrivacyPolicyView } from './HelpViews'
 import { fetchKeyBackupFromSupabase } from '../../lib/keyBackup'
 import { fetchLinkedDevices, revokeLinkedDevice } from '../../lib/qrLinking'
 import { authenticateGoogleDrive, getGoogleAccessToken, uploadChatBackupToDrive, downloadChatBackupFromDrive, getStoredGoogleClientId, saveGoogleClientId, findDriveBackupFile } from '../../lib/googleDrive'
@@ -44,6 +45,7 @@ export default function SettingsPage({ onBack }) {
   const { user, profile, updateProfile, signOut, encryptionStatus, resetEncryptionKeys } = useAuth()
   const { messages, conversations } = useChat()
   const [section, setSection] = useState(null)
+  const [helpSubPage, setHelpSubPage] = useState(null) // null | 'faq' | 'contact' | 'privacy'
   const [resetting, setResetting] = useState(false)
   const [editName, setEditName] = useState(false)
   const [editStatus, setEditStatus] = useState(false)
@@ -206,15 +208,32 @@ export default function SettingsPage({ onBack }) {
     { id: 'help', icon: <HelpCircle size={20} />, label: 'Help and feedback', sub: 'Help centre, contact us, privacy policy' },
   ]
 
+  const helpTitleMap = { faq: 'FAQ', contact: 'Contact Us', privacy: 'Privacy Policy' }
+
   // ── Sub-section render ─────────────────────────────────────────
   if (section) {
     return (
       <div className="settings-page">
         <div className="settings-header">
-          <button className="icon-btn" onClick={() => setSection(null)}><ArrowLeft size={20} /></button>
-          <div className="settings-header-title">{categories.find(c => c.id === section)?.label || section}</div>
+          <button
+            className="icon-btn"
+            onClick={() => {
+              if (section === 'help' && helpSubPage) setHelpSubPage(null)
+              else { setHelpSubPage(null); setSection(null) }
+            }}
+          >
+            <ArrowLeft size={20} />
+          </button>
+          <div className="settings-header-title">
+            {section === 'help' && helpSubPage
+              ? helpTitleMap[helpSubPage]
+              : (categories.find(c => c.id === section)?.label || section)}
+          </div>
         </div>
-        <div className="settings-body">
+        <div
+          className="settings-body"
+          style={section === 'help' && helpSubPage === 'privacy' ? { maxWidth: 780 } : undefined}
+        >
 
           {/* ── ACCOUNT ── */}
           {section === 'account' && (
@@ -601,16 +620,46 @@ export default function SettingsPage({ onBack }) {
           )}
 
           {/* ── HELP ── */}
-          {section === 'help' && (
+          {section === 'help' && !helpSubPage && (
             <div className="settings-section">
               <div className="settings-section-title">Help & Support</div>
-              <SettingRow icon={<HelpCircle size={16} />} label="FAQ" sub="Frequently asked questions" right={<ChevronRight size={16} color="var(--text-muted)" />} />
-              <SettingRow icon={<MessageSquare size={16} />} label="Contact Us" sub="Send feedback or report issues" right={<ChevronRight size={16} color="var(--text-muted)" />} />
-              <SettingRow icon={<Shield size={16} />} label="Privacy Policy" right={<ChevronRight size={16} color="var(--text-muted)" />} />
+              <SettingRow
+                icon={<HelpCircle size={16} />}
+                label="FAQ"
+                sub="18 frequently asked questions & interactive search"
+                right={<ChevronRight size={16} color="var(--text-muted)" />}
+                onClick={() => setHelpSubPage('faq')}
+              />
+              <SettingRow
+                icon={<MessageSquare size={16} />}
+                label="Contact Us"
+                sub="Send feedback or report issues via Gmail"
+                right={<ChevronRight size={16} color="var(--text-muted)" />}
+                onClick={() => setHelpSubPage('contact')}
+              />
+              <SettingRow
+                icon={<Shield size={16} />}
+                label="Privacy Policy"
+                sub="14-section security architecture & privacy policy"
+                right={<ChevronRight size={16} color="var(--text-muted)" />}
+                onClick={() => setHelpSubPage('privacy')}
+              />
               <div style={{ padding: '20px 16px', textAlign: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
                 WaveChat v2.0.0<br />Built with ❤️ using React + Supabase
               </div>
             </div>
+          )}
+
+          {section === 'help' && helpSubPage === 'faq' && (
+            <FaqView onOpenContact={() => setHelpSubPage('contact')} />
+          )}
+
+          {section === 'help' && helpSubPage === 'contact' && (
+            <ContactUsView user={user} profile={profile} encryptionStatus={encryptionStatus} />
+          )}
+
+          {section === 'help' && helpSubPage === 'privacy' && (
+            <PrivacyPolicyView onOpenContact={() => setHelpSubPage('contact')} />
           )}
 
           {/* ── GENERAL & THEMES ── */}
