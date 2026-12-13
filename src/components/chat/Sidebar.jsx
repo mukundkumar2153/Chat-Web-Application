@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { Waves, Search, MoreVertical, Edit, MessageSquare, Phone, Settings, Pin, BellOff, Trash2, Plus, X, Star, CheckCheck, Lock, LogOut, Users, Video, PhoneIncoming, PhoneMissed, PhoneOutgoing } from 'lucide-react'
+import { Waves, Search, MoreVertical, Edit, MessageSquare, CircleDashed, Phone, Settings, Pin, BellOff, Trash2, Plus, X, Star, CheckCheck, LogOut, Users, Video, PhoneIncoming, PhoneMissed, PhoneOutgoing } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
 import { useCall } from '../../context/CallContext'
@@ -129,8 +129,8 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
 
   const tabs = [
     { id: 'chats', icon: MessageSquare, label: 'Chats' },
+    { id: 'status', icon: CircleDashed, label: 'Status' },
     { id: 'calls', icon: Phone, label: 'Calls' },
-    { id: 'settings', icon: Settings, label: 'Settings' },
   ]
 
   return (
@@ -164,7 +164,7 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
                   </div>
                 )}
                 <div className="dropdown-item" onClick={() => { onOpenSettings(); setHeaderMenu(false) }}>
-                  <Lock size={15} /> Settings & Privacy
+                  <Settings size={15} /> Settings
                 </div>
                 <div style={{ height: 1, background: 'var(--border)', margin: '4px 0' }} />
                 <div className="dropdown-item danger" onClick={() => { signOut(); setHeaderMenu(false) }}>
@@ -180,7 +180,7 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
       <div className="nav-tabs">
         {tabs.map(tab => (
           <div key={tab.id} className={`nav-tab ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => { setActiveTab(tab.id); if (tab.id === 'settings') onOpenSettings() }}>
+            onClick={() => setActiveTab(tab.id)}>
             <tab.icon size={18} /><span>{tab.label}</span>
           </div>
         ))}
@@ -241,6 +241,15 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
             })}
             <div className="fab" onClick={onNewChat} title="New chat"><Plus size={22} /></div>
           </>
+        )}
+
+        {/* ── STATUS TAB ── */}
+        {activeTab === 'status' && (
+          <div className="empty-state" style={{ paddingTop: '60px' }}>
+            <div className="empty-state-icon"><CircleDashed size={32} /></div>
+            <div className="empty-state-title">Status</div>
+            <div className="empty-state-sub">Status updates will appear here</div>
+          </div>
         )}
 
         {/* ── CALLS TAB ── */}

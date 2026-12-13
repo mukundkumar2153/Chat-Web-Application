@@ -39,9 +39,14 @@ export default function StarredMessagesModal({ onClose }) {
         try {
           const key = await getConversationKey({ conversationId: msg.conversation_id, myUserId: user.id })
           if (key && msg.content && msg.nonce) {
-            return { ...msg, content: decryptText(msg.content, msg.nonce, key) ?? msg.content }
+            return { ...msg, content: decryptText(msg.content, msg.nonce, key) ?? '🔒 Unable to decrypt this message' }
           }
-        } catch { /* ignore decrypt errors */ }
+          if (msg.nonce) {
+            return { ...msg, content: '🔒 Unable to decrypt this message' }
+          }
+        } catch {
+          if (msg.nonce) return { ...msg, content: '🔒 Unable to decrypt this message' }
+        }
         return msg
       }))
       setMessages(decrypted)

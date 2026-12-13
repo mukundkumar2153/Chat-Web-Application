@@ -1,33 +1,18 @@
 import { supabase } from './supabase'
-import { getPrivateKey, storePrivateKey } from './crypto'
-
-// BIP39 standard 2048-word English list (truncated subset of 128 easy distinct words for zero-dependency lightness)
-const WORDLIST = [
-  'abandon', 'ability', 'able', 'about', 'above', 'absent', 'absorb', 'abstract', 'absurd', 'abuse',
-  'access', 'accident', 'account', 'accuse', 'achieve', 'acid', 'acoustic', 'acquire', 'across', 'act',
-  'action', 'actor', 'actress', 'actual', 'adapt', 'add', 'addict', 'address', 'adjust', 'admit',
-  'adult', 'advance', 'advice', 'aerobic', 'afford', 'afraid', 'again', 'age', 'agent', 'agree',
-  'ahead', 'aim', 'air', 'airport', 'aisle', 'alarm', 'album', 'alcohol', 'alert', 'alien',
-  'all', 'alley', 'allow', 'almost', 'alone', 'alpha', 'already', 'also', 'alter', 'always',
-  'amateur', 'amazing', 'among', 'amount', 'amused', 'analyst', 'anchor', 'ancient', 'anger', 'angle',
-  'angry', 'animal', 'ankle', 'announce', 'annual', 'another', 'answer', 'antenna', 'antique', 'anxiety',
-  'any', 'apart', 'apology', 'appear', 'apple', 'approve', 'april', 'arch', 'arctic', 'area',
-  'arena', 'argue', 'arm', 'armed', 'armor', 'army', 'around', 'arrange', 'arrest', 'arrive',
-  'arrow', 'art', 'artefact', 'artist', 'artwork', 'ask', 'aspect', 'assault', 'asset', 'assist',
-  'assume', 'asthma', 'athlete', 'atom', 'attack', 'attend', 'attitude', 'attract', 'auction', 'audit',
-  'august', 'aunt', 'author', 'auto', 'autumn', 'average', 'avocado', 'avoid', 'awake', 'aware'
-]
+import { getPrivateKey, storePrivateKey, isValidSecretKey } from './crypto'
+import { PASSPHRASE_WORDS } from './passphraseWords'
 
 /**
- * Generate a 12-word recovery passphrase using cryptographically secure random numbers
+ * Generate a 12-word recovery passphrase using cryptographically secure random numbers (132 bits of entropy)
  */
 export function generateMnemonicPassphrase() {
   const words = []
-  const randomBytes = new Uint8Array(12)
-  window.crypto.getRandomValues(randomBytes)
+  const randomValues = new Uint16Array(12)
+  window.crypto.getRandomValues(randomValues)
+  const mask = PASSPHRASE_WORDS.length - 1 // 2047 (2048 is a power of 2 -> zero modulo bias)
   for (let i = 0; i < 12; i++) {
-    const index = randomBytes[i] % WORDLIST.length
-    words.push(WORDLIST[index])
+    const index = randomValues[i] & mask
+    words.push(PASSPHRASE_WORDS[index])
   }
   return words.join(' ')
 }
@@ -55,9 +40,10 @@ function base64ToUint8(base64) {
  */
 async function deriveKeyFromPassphrase(passphrase, saltBytes) {
   const enc = new TextEncoder()
+  const normalized = passphrase.trim().replace(/\s+/g, ' ').toLowerCase()
   const passphraseKey = await window.crypto.subtle.importKey(
     'raw',
-    enc.encode(passphrase.trim().toLowerCase()),
+    enc.encode(normalized),
     'PBKDF2',
     false,
     ['deriveKey']
@@ -174,6 +160,10 @@ export async function restorePrivateKeyFromBackup(userId, passphrase) {
     backup.iv,
     passphrase
   )
+
+  if (!isValidSecretKey(privateKey)) {
+    throw new Error('Decrypted backup did not contain a valid private key')
+  }
 
   // Store in localStorage for WaveChat TweetNaCl usage
   storePrivateKey(userId, privateKey)

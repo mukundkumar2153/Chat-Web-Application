@@ -22,11 +22,15 @@ export function CallProvider({ children }) {
   const pcRef = useRef(null)
   const channelRef = useRef(null)
   const durationTimerRef = useRef(null)
+  const endCallTimerRef = useRef(null)
   const localStreamRef = useRef(null)
   const dialingAudioRef = useRef(null)
   const ringAudioRef = useRef(null)
   const pendingOfferRef = useRef(null)
   const iceCandidatesQueueRef = useRef([])
+  const readyResolverRef = useRef(null)
+  const callStatusRef = useRef(null)
+  callStatusRef.current = callStatus
 
   // Call tracking refs
   const callStartTimeRef = useRef(null)
@@ -58,33 +62,43 @@ export function CallProvider({ children }) {
     if (ringAudioRef.current) { ringAudioRef.current.pause(); ringAudioRef.current = null }
   }
 
-  // ─── Save call to DB ──────────────────────────────
+  // ─── Save call to DB (caller only, prevents duplicate rows) ──
   async function saveCallRecord(status) {
-    if (!callMetaRef.current) return
-    const { callerId, receiverId, convId, type } = callMetaRef.current
+    const meta = callMetaRef.current
+    if (!meta) return
+    callMetaRef.current = null // clear immediately so concurrent calls cannot double-insert
+
     const duration = callStartTimeRef.current
       ? Math.floor((Date.now() - callStartTimeRef.current) / 1000)
       : 0
+    callStartTimeRef.current = null
+
+    if (meta.callerId !== user?.id) return
 
     try {
       await supabase.from('calls').insert({
-        conversation_id: convId,
-        caller_id: callerId,
-        receiver_id: receiverId,
-        call_type: type,
+        conversation_id: meta.convId,
+        caller_id: meta.callerId,
+        receiver_id: meta.receiverId,
+        call_type: meta.type,
         status,
         duration_seconds: duration,
       })
     } catch (e) {
       console.warn('Could not save call record:', e)
     }
-
-    callMetaRef.current = null
-    callStartTimeRef.current = null
   }
 
   // ─── Cleanup ──────────────────────────────────────
   function clearCallState() {
+    if (endCallTimerRef.current) {
+      clearTimeout(endCallTimerRef.current)
+      endCallTimerRef.current = null
+    }
+    if (readyResolverRef.current) {
+      readyResolverRef.current()
+      readyResolverRef.current = null
+    }
     stopSounds()
     stopStream(localStreamRef.current)
     localStreamRef.current = null
@@ -95,6 +109,7 @@ export function CallProvider({ children }) {
     if (pcRef.current) { pcRef.current.close(); pcRef.current = null }
     if (channelRef.current) { supabase.removeChannel(channelRef.current); channelRef.current = null }
     clearInterval(durationTimerRef.current)
+    durationTimerRef.current = null
     setLocalStream(null)
     setRemoteStream(null)
     setCallStatus(null)
@@ -107,7 +122,13 @@ export function CallProvider({ children }) {
     setCallError(null)
   }
 
+  function scheduleClearCallState(delayMs) {
+    if (endCallTimerRef.current) clearTimeout(endCallTimerRef.current)
+    endCallTimerRef.current = setTimeout(clearCallState, delayMs)
+  }
+
   function startDurationTimer() {
+    if (callStartTimeRef.current) return
     callStartTimeRef.current = Date.now()
     setCallDuration(0)
     clearInterval(durationTimerRef.current)
@@ -115,6 +136,7 @@ export function CallProvider({ children }) {
   }
 
   function broadcast(event, payload) {
+    if (!user?.id) return
     channelRef.current?.send({ type: 'broadcast', event, payload: { ...payload, from: user.id } })
   }
 
@@ -126,7 +148,6 @@ export function CallProvider({ children }) {
     addTracksToConnection(pc, stream)
 
     pc.ontrack = (e) => {
-      console.log('🎵 Remote track received!')
       setRemoteStream(e.streams[0])
     }
 
@@ -134,17 +155,29 @@ export function CallProvider({ children }) {
       if (e.candidate) broadcast(SIGNAL.ICE, { candidate: e.candidate })
     }
 
+    const handleConnected = () => {
+      stopSounds()
+      setCallStatus('connected')
+      startDurationTimer()
+    }
+
     pc.onconnectionstatechange = () => {
-      console.log('📡 Connection state:', pc.connectionState)
       if (pc.connectionState === 'connected') {
-        stopSounds()
-        setCallStatus('connected')
-        startDurationTimer()
+        handleConnected()
       }
       if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
-        endCall(false)
+        if (callStatusRef.current && callStatusRef.current !== 'ended') {
+          endCall(false)
+        }
       }
     }
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        handleConnected()
+      }
+    }
+
     return pc
   }
 
@@ -157,58 +190,71 @@ export function CallProvider({ children }) {
     })
     channelRef.current = channel
 
-    channel
-      .on('broadcast', { event: SIGNAL.OFFER }, async (msg) => {
-        if (msg.payload.from === user.id) return
-        console.log('📨 Got OFFER')
-        pendingOfferRef.current = msg.payload.sdp
-        if (localStreamRef.current) {
-          await processOffer(msg.payload.sdp)
-          pendingOfferRef.current = null
+    return new Promise((resolve) => {
+      let resolved = false
+      const done = () => {
+        if (!resolved) {
+          resolved = true
+          resolve(channel)
         }
-      })
-      .on('broadcast', { event: SIGNAL.ANSWER }, async (msg) => {
-        if (msg.payload.from === user.id) return
-        console.log('📨 Got ANSWER')
-        if (pcRef.current) {
-          await pcRef.current.setRemoteDescription(
-            new RTCSessionDescription({ type: 'answer', sdp: msg.payload.sdp })
-          )
-          await processQueuedIceCandidates()
-        }
-      })
-      .on('broadcast', { event: SIGNAL.ICE }, async (msg) => {
-        if (msg.payload.from === user.id) return
-        try {
-          if (pcRef.current && pcRef.current.remoteDescription && pcRef.current.remoteDescription.type) {
-            await pcRef.current.addIceCandidate(new RTCIceCandidate(msg.payload.candidate))
-          } else {
-            iceCandidatesQueueRef.current.push(msg.payload.candidate)
-          }
-        } catch (e) { console.warn('ICE error:', e) }
-      })
-      .on('broadcast', { event: SIGNAL.HANGUP }, async () => {
-        console.log('📨 Got HANGUP')
-        // Save as completed if was connected, else missed
-        const status = callStartTimeRef.current ? 'completed' : 'missed'
-        await saveCallRecord(status)
-        endCall(false)
-      })
-      .on('broadcast', { event: SIGNAL.REJECT }, async () => {
-        stopSounds()
-        await saveCallRecord('declined')
-        setCallError('Call declined')
-        setTimeout(clearCallState, 2000)
-      })
-      .on('broadcast', { event: SIGNAL.BUSY }, async () => {
-        stopSounds()
-        await saveCallRecord('missed')
-        setCallError('User is busy')
-        setTimeout(clearCallState, 2000)
-      })
-      .subscribe((status) => console.log('📡 Signal channel:', status))
+      }
+      setTimeout(done, 3000)
 
-    return channel
+      channel
+        .on('broadcast', { event: SIGNAL.READY }, () => {
+          if (readyResolverRef.current) {
+            readyResolverRef.current()
+            readyResolverRef.current = null
+          }
+        })
+        .on('broadcast', { event: SIGNAL.OFFER }, async (msg) => {
+          if (msg.payload.from === user?.id) return
+          pendingOfferRef.current = msg.payload.sdp
+          if (localStreamRef.current) {
+            await processOffer(msg.payload.sdp)
+            pendingOfferRef.current = null
+          }
+        })
+        .on('broadcast', { event: SIGNAL.ANSWER }, async (msg) => {
+          if (msg.payload.from === user?.id) return
+          if (pcRef.current) {
+            await pcRef.current.setRemoteDescription(
+              new RTCSessionDescription({ type: 'answer', sdp: msg.payload.sdp })
+            )
+            await processQueuedIceCandidates()
+          }
+        })
+        .on('broadcast', { event: SIGNAL.ICE }, async (msg) => {
+          if (msg.payload.from === user?.id) return
+          try {
+            if (pcRef.current && pcRef.current.remoteDescription && pcRef.current.remoteDescription.type) {
+              await pcRef.current.addIceCandidate(new RTCIceCandidate(msg.payload.candidate))
+            } else {
+              iceCandidatesQueueRef.current.push(msg.payload.candidate)
+            }
+          } catch (e) { console.warn('ICE error:', e) }
+        })
+        .on('broadcast', { event: SIGNAL.HANGUP }, async () => {
+          const status = callStartTimeRef.current ? 'completed' : 'missed'
+          await saveCallRecord(status)
+          endCall(false)
+        })
+        .on('broadcast', { event: SIGNAL.REJECT }, async () => {
+          stopSounds()
+          await saveCallRecord('declined')
+          setCallError('Call declined')
+          scheduleClearCallState(2000)
+        })
+        .on('broadcast', { event: SIGNAL.BUSY }, async () => {
+          stopSounds()
+          await saveCallRecord('missed')
+          setCallError('User is busy')
+          scheduleClearCallState(2000)
+        })
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') done()
+        })
+    })
   }
 
   async function processQueuedIceCandidates() {
@@ -225,30 +271,28 @@ export function CallProvider({ children }) {
   }
 
   async function processOffer(sdp) {
-    console.log('⚙️ Processing offer...')
     const pc = await setupPeerConnection(localStreamRef.current)
     await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp }))
     await processQueuedIceCandidates()
     const answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
     broadcast(SIGNAL.ANSWER, { sdp: answer.sdp })
-    console.log('✅ Answer sent!')
     stopSounds()
-    setCallStatus('connected')
-    startDurationTimer()
+    setCallStatus('connecting')
   }
 
   // ─── Public API ────────────────────────────────────
 
-  const startCall = useCallback(async (targetUser, convId, type = 'audio') => {
-    if (callStatus) return
+  const startCall = useCallback(async (targetUser, convId, rawType = 'audio') => {
+    if (callStatusRef.current || !user?.id || !targetUser?.id) return
+    const type = rawType === 'voice' ? 'audio' : rawType
+
     setCallError(null)
     setRemoteUser(targetUser)
     setCallType(type)
     setConversationId(convId)
     setCallStatus('outgoing')
 
-    // Store call meta for DB save
     callMetaRef.current = {
       callerId: user.id,
       receiverId: targetUser.id,
@@ -257,25 +301,44 @@ export function CallProvider({ children }) {
     }
 
     playDialing()
-    subscribeSignaling(convId)
+    await subscribeSignaling(convId)
 
     const { stream, error } = await getLocalStream({ video: type === 'video', audio: true })
     if (error) {
       stopSounds()
       await saveCallRecord('failed')
       setCallError('Microphone access denied')
-      setTimeout(clearCallState, 3000)
+      scheduleClearCallState(3000)
       return
     }
     localStreamRef.current = stream
     setLocalStream(stream)
 
+    // Prepare to wait for receiver READY signal (with 1500ms fallback)
+    const readyPromise = new Promise((resolve) => {
+      readyResolverRef.current = resolve
+      setTimeout(() => {
+        if (readyResolverRef.current === resolve) {
+          readyResolverRef.current = null
+          resolve()
+        }
+      }, 1500)
+    })
+
     // Notify receiver
     const notifyCh = supabase.channel(`user-call:${targetUser.id}`, {
       config: { broadcast: { self: false } }
     })
-    await new Promise(resolve => notifyCh.subscribe(s => { if (s === 'SUBSCRIBED') resolve() }))
-    notifyCh.send({
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 2500)
+      notifyCh.subscribe((s) => {
+        if (s === 'SUBSCRIBED') {
+          clearTimeout(t)
+          resolve()
+        }
+      })
+    })
+    await notifyCh.send({
       type: 'broadcast',
       event: SIGNAL.RING,
       payload: {
@@ -288,8 +351,9 @@ export function CallProvider({ children }) {
     })
     setTimeout(() => supabase.removeChannel(notifyCh), 3000)
 
-    // Wait then send offer
-    await new Promise(r => setTimeout(r, 2000))
+    await readyPromise
+    if (!localStreamRef.current || callStatusRef.current === 'ended') return
+
     const pc = await setupPeerConnection(stream)
     const offer = await pc.createOffer({
       offerToReceiveAudio: true,
@@ -297,9 +361,7 @@ export function CallProvider({ children }) {
     })
     await pc.setLocalDescription(offer)
     broadcast(SIGNAL.OFFER, { sdp: offer.sdp })
-    console.log('📤 Offer sent!')
-
-  }, [callStatus, profile, user])
+  }, [profile, user])
 
   const acceptCall = useCallback(async () => {
     stopSounds()
@@ -307,8 +369,9 @@ export function CallProvider({ children }) {
 
     const { stream, error } = await getLocalStream({ video: type === 'video', audio: true })
     if (error) {
+      broadcast(SIGNAL.REJECT, {})
       setCallError('Microphone access denied')
-      setTimeout(clearCallState, 3000)
+      scheduleClearCallState(2500)
       return
     }
     localStreamRef.current = stream
@@ -319,14 +382,14 @@ export function CallProvider({ children }) {
       await processOffer(pendingOfferRef.current)
       pendingOfferRef.current = null
     }
-  }, [callType])
+  }, [callType, user])
 
   const rejectCall = useCallback(async () => {
     stopSounds()
     broadcast(SIGNAL.REJECT, {})
-    await saveCallRecord('declined')
+    callMetaRef.current = null
     clearCallState()
-  }, [])
+  }, [user])
 
   const endCall = useCallback(async (sendSignal = true) => {
     stopSounds()
@@ -336,8 +399,8 @@ export function CallProvider({ children }) {
       await saveCallRecord(status)
     }
     setCallStatus('ended')
-    setTimeout(clearCallState, 1200)
-  }, [])
+    scheduleClearCallState(1200)
+  }, [user])
 
   const toggleMute = useCallback(() => {
     if (!localStreamRef.current) return
@@ -351,38 +414,52 @@ export function CallProvider({ children }) {
     setIsVideoOff(p => !p)
   }, [])
 
-  // ─── Listen for incoming ring ──────────────────────
+  // ─── Listen for incoming ring (subscribed once per user session) ──
   useEffect(() => {
-    if (!user) return
+    if (!user?.id) return
     const ch = supabase.channel(`user-call:${user.id}`, {
       config: { broadcast: { self: false } }
     })
-      .on('broadcast', { event: SIGNAL.RING }, (msg) => {
-        const { from, caller_name, caller_avatar, type, conv_id } = msg.payload
-        if (from === user.id) return
-        if (callStatus) return
+      .on('broadcast', { event: SIGNAL.RING }, async (msg) => {
+        const { from, caller_name, caller_avatar, type, conv_id } = msg.payload || {}
+        if (!from || from === user.id) return
 
-        console.log('📲 Incoming call from', caller_name)
+        // If already in a call, reply BUSY on that call's signaling channel
+        if (callStatusRef.current) {
+          const busyCh = supabase.channel(`call:${conv_id}`, {
+            config: { broadcast: { self: false } }
+          })
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, 1500)
+            busyCh.subscribe((s) => { if (s === 'SUBSCRIBED') { clearTimeout(t); resolve() } })
+          })
+          await busyCh.send({ type: 'broadcast', event: SIGNAL.BUSY, payload: { from: user.id } })
+          setTimeout(() => supabase.removeChannel(busyCh), 1500)
+          return
+        }
 
-        // Store call meta (receiver side)
+        const normalizedType = type === 'voice' ? 'audio' : (type || 'audio')
+
         callMetaRef.current = {
           callerId: from,
           receiverId: user.id,
           convId: conv_id,
-          type,
+          type: normalizedType,
         }
 
         setRemoteUser({ id: from, display_name: caller_name, avatar_url: caller_avatar })
-        setCallType(type)
+        setCallType(normalizedType)
         setConversationId(conv_id)
         setCallStatus('incoming')
-        subscribeSignaling(conv_id)
         playRinging()
+
+        await subscribeSignaling(conv_id)
+        broadcast(SIGNAL.READY, {})
       })
       .subscribe()
 
     return () => supabase.removeChannel(ch)
-  }, [user?.id, callStatus])
+  }, [user?.id])
 
   useEffect(() => () => clearCallState(), [])
 

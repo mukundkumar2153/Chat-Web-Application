@@ -33,29 +33,40 @@ export default function NewChatModal({ onClose }) {
     if (starting) return
     setStarting(true)
     try {
-      // Check if DM already exists
+      // Check if DM already exists (single batched query)
       const { data: existing } = await supabase
         .from('conversation_members')
         .select('conversation_id, conversations!inner(id, is_group)')
         .eq('user_id', user.id)
         .eq('conversations.is_group', false)
 
-      if (existing) {
-        for (const cm of existing) {
-          const { data: members } = await supabase
-            .from('conversation_members')
-            .select('user_id')
-            .eq('conversation_id', cm.conversation_id)
-          if (members?.length === 2 && members.some(m => m.user_id === otherUser.id)) {
-            const { data: conv } = await supabase
-              .from('conversations')
-              .select('*')
-              .eq('id', cm.conversation_id)
-              .single()
-            setActiveConversation({ ...conv, other_user: otherUser })
-            onClose()
-            return
-          }
+      const existingConvIds = (existing || []).map(cm => cm.conversation_id)
+      if (existingConvIds.length > 0) {
+        const { data: allMembers } = await supabase
+          .from('conversation_members')
+          .select('conversation_id, user_id')
+          .in('conversation_id', existingConvIds)
+
+        const membersByConv = new Map()
+        for (const m of allMembers || []) {
+          if (!membersByConv.has(m.conversation_id)) membersByConv.set(m.conversation_id, [])
+          membersByConv.get(m.conversation_id).push(m.user_id)
+        }
+
+        const matchedConvId = existingConvIds.find(cid => {
+          const list = membersByConv.get(cid) || []
+          return list.length === 2 && list.includes(otherUser.id)
+        })
+
+        if (matchedConvId) {
+          const { data: conv } = await supabase
+            .from('conversations')
+            .select('*')
+            .eq('id', matchedConvId)
+            .single()
+          setActiveConversation({ ...conv, other_user: otherUser })
+          onClose()
+          return
         }
       }
 
@@ -67,10 +78,11 @@ export default function NewChatModal({ onClose }) {
         .single()
       if (convErr) throw convErr
 
-      await supabase.from('conversation_members').insert([
+      const { error: memErr } = await supabase.from('conversation_members').insert([
         { conversation_id: conv.id, user_id: user.id },
         { conversation_id: conv.id, user_id: otherUser.id },
       ])
+      if (memErr) throw memErr
 
       // Set up end-to-end encryption for this conversation right away
       await createAndDistributeConversationKey({

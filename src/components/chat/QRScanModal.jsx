@@ -1,19 +1,20 @@
 import { useState, useEffect, useRef } from 'react'
-import { Camera, X, CheckCircle2, AlertCircle, RefreshCw } from 'lucide-react'
+import { Camera, X, CheckCircle2, AlertCircle } from 'lucide-react'
 import { Html5Qrcode } from 'html5-qrcode'
 import { scanAndConnectDevice } from '../../lib/qrLinking'
 
-export default function QRScanModal({ onClose, onSuccess }) {
+export default function QRScanModal({ onClose, onSuccess, needsSession = false }) {
   const [status, setStatus] = useState('scanning') // 'scanning' | 'connecting' | 'success' | 'error'
   const [errorMessage, setErrorMessage] = useState('')
-  const scannerRef = useRef(null)
+  const [scanAttempt, setScanAttempt] = useState(0)
   const isScanningRef = useRef(false)
+  const cleanupPairRef = useRef(null)
 
   useEffect(() => {
+    if (status !== 'scanning') return
+    isScanningRef.current = false
     const readerId = 'qr-reader-element'
     const html5Qrcode = new Html5Qrcode(readerId)
-    scannerRef.current = html5Qrcode
-
     const config = { fps: 10, qrbox: { width: 220, height: 220 } }
 
     html5Qrcode
@@ -27,15 +28,16 @@ export default function QRScanModal({ onClose, onSuccess }) {
 
           setStatus('connecting')
 
-          scanAndConnectDevice({
+          cleanupPairRef.current = scanAndConnectDevice({
             qrDataString: decodedText,
             deviceName: window.navigator.userAgent.includes('Mobile') ? 'Mobile Browser' : 'Desktop Browser',
+            needsSession,
             onSuccess: ({ userId }) => {
               setStatus('success')
               setTimeout(() => {
                 onSuccess?.(userId)
                 onClose?.()
-              }, 1800)
+              }, 1400)
             },
             onError: (err) => {
               setStatus('error')
@@ -45,7 +47,7 @@ export default function QRScanModal({ onClose, onSuccess }) {
         },
         () => {}
       )
-      .catch((err) => {
+      .catch(() => {
         setStatus('error')
         setErrorMessage('Camera access denied or unreadable. Please allow camera permissions.')
       })
@@ -55,7 +57,20 @@ export default function QRScanModal({ onClose, onSuccess }) {
         html5Qrcode.stop().catch(() => {})
       }
     }
+  }, [scanAttempt, status, needsSession])
+
+  useEffect(() => {
+    return () => {
+      cleanupPairRef.current?.()
+    }
   }, [])
+
+  function handleRetry() {
+    cleanupPairRef.current?.()
+    setErrorMessage('')
+    setStatus('scanning')
+    setScanAttempt(a => a + 1)
+  }
 
   return (
     <div className="modal-overlay" onClick={e => e.target === e.currentTarget && onClose?.()}>
@@ -80,17 +95,17 @@ export default function QRScanModal({ onClose, onSuccess }) {
               Device Linked Successfully!
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              Private key received & encrypted. Reloading WaveChat...
+              Private key received & encrypted. Opening WaveChat...
             </div>
           </div>
         ) : status === 'connecting' ? (
           <div style={{ padding: '40px 10px' }}>
             <div className="spinner" style={{ width: 36, height: 36, margin: '0 auto 16px' }} />
             <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>
-              Pairing devices...
+              Waiting for approval...
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
-              Securing device-to-device end-to-end key transfer
+              Approve the pairing prompt on your primary device
             </div>
           </div>
         ) : status === 'error' ? (
@@ -102,7 +117,7 @@ export default function QRScanModal({ onClose, onSuccess }) {
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
               {errorMessage}
             </div>
-            <button className="primary-btn" onClick={() => window.location.reload()}>
+            <button className="primary-btn" onClick={handleRetry}>
               Try Again
             </button>
           </div>

@@ -440,7 +440,13 @@ export default function LoginPage() {
           By continuing, you agree to WaveChat's Terms of Service and Privacy Policy.
         </div>
       </div>
-      {showQRScan && <QRScanModal onClose={() => setShowQRScan(false)} onSuccess={() => window.location.reload()} />}
+      {showQRScan && (
+        <QRScanModal
+          needsSession={true}
+          onClose={() => setShowQRScan(false)}
+          onSuccess={() => navigate('/')}
+        />
+      )}
     </div>
   )
 }

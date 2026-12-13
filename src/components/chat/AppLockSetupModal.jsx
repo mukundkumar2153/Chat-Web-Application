@@ -21,19 +21,20 @@ export default function AppLockSetupModal({ onClose }) {
     setStep('confirm')
   }
 
-  function handleConfirmPin() {
+  async function handleConfirmPin() {
     if (confirmPin !== pin) {
       setError('PINs do not match. Try again.')
       setConfirmPin('')
       return
     }
-    setPin(pin)
+    await setPin(pin)
     setSuccess('App lock enabled!')
     setTimeout(onClose, 1200)
   }
 
-  function handleDisable() {
-    if (!verifyPin(currentPin)) {
+  async function handleDisable() {
+    const ok = await verifyPin(currentPin)
+    if (!ok) {
       setError('Wrong PIN')
       setCurrentPin('')
       return

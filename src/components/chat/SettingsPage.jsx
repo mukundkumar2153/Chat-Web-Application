@@ -15,7 +15,7 @@ import PassphraseSetupModal from './PassphraseSetupModal'
 import QRLinkModal from './QRLinkModal'
 import { fetchKeyBackupFromSupabase } from '../../lib/keyBackup'
 import { fetchLinkedDevices, revokeLinkedDevice } from '../../lib/qrLinking'
-import { authenticateGoogleDrive, getGoogleAccessToken, uploadChatBackupToDrive, downloadChatBackupFromDrive, getStoredGoogleClientId, saveGoogleClientId } from '../../lib/googleDrive'
+import { authenticateGoogleDrive, getGoogleAccessToken, uploadChatBackupToDrive, downloadChatBackupFromDrive, getStoredGoogleClientId, saveGoogleClientId, findDriveBackupFile } from '../../lib/googleDrive'
 
 function Toggle({ on, onToggle }) {
   return (
@@ -64,13 +64,17 @@ export default function SettingsPage({ onBack }) {
   const [gdriveStatus, setGdriveStatus] = useState('')
   const [gdriveLoading, setGdriveLoading] = useState(false)
   const [passphrasePrompt, setPassphrasePrompt] = useState('')
+  const [gdriveBackupMeta, setGdriveBackupMeta] = useState(null)
 
   useEffect(() => {
     if (user?.id) {
       fetchKeyBackupFromSupabase(user.id).then(b => setHasKeyBackup(!!b)).catch(() => {})
       loadDevices()
     }
-  }, [user])
+    if (gdriveToken) {
+      findDriveBackupFile(gdriveToken).then(setGdriveBackupMeta).catch(() => {})
+    }
+  }, [user, gdriveToken])
 
   async function loadDevices() {
     if (!user?.id) return
@@ -114,11 +118,12 @@ export default function SettingsPage({ onBack }) {
     setGdriveLoading(true)
     setGdriveStatus('Preparing backup...')
     try {
-      await uploadChatBackupToDrive({
-        messagesData: { conversations, messagesCount: messages.length },
+      const res = await uploadChatBackupToDrive({
+        userId: user.id,
         passphrase: passphrasePrompt.trim(),
         onProgress: setGdriveStatus,
       })
+      setGdriveBackupMeta(res)
     } catch (err) {
       setGdriveStatus('Backup failed: ' + err.message)
     } finally {
@@ -135,11 +140,13 @@ export default function SettingsPage({ onBack }) {
     setGdriveStatus('Fetching backup from Google Drive...')
     try {
       const data = await downloadChatBackupFromDrive({
+        userId: user.id,
         passphrase: passphrasePrompt.trim(),
         onProgress: setGdriveStatus,
       })
-      alert(`Restored cloud backup from ${data.exported_at}! Reloading...`)
-      window.location.reload()
+      if (data.keyRestored) {
+        window.location.reload()
+      }
     } catch (err) {
       setGdriveStatus('Restore failed: ' + err.message)
     } finally {
@@ -805,6 +812,13 @@ export default function SettingsPage({ onBack }) {
                     </button>
                   </div>
 
+                  {gdriveBackupMeta?.modifiedTime && (
+                    <div style={{ marginBottom: 10, fontSize: 11, color: 'var(--text-muted)' }}>
+                      Last Drive backup: {new Date(gdriveBackupMeta.modifiedTime).toLocaleString()}
+                      {gdriveBackupMeta.size ? ` (${Math.max(1, Math.round(Number(gdriveBackupMeta.size) / 1024))} KB)` : ''}
+                    </div>
+                  )}
+
                   {gdriveStatus && (
                     <div style={{ marginTop: 10, fontSize: 12, color: 'var(--accent)', background: 'var(--bg-elevated)', padding: '8px 10px', borderRadius: 8 }}>
                       {gdriveStatus}
@@ -894,6 +908,7 @@ export default function SettingsPage({ onBack }) {
       {showQRLinkModal && (
         <QRLinkModal
           user={user}
+          profile={profile}
           onClose={() => setShowQRLinkModal(false)}
         />
       )}

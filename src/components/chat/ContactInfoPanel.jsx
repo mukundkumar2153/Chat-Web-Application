@@ -3,6 +3,7 @@ import { X, Phone, Video, Search, Star, Bell, BellOff, Shield, Clock, Trash2, Ba
 import Avatar from '../ui/Avatar'
 import EditContactPanel from './EditContactPanel'   // path apne folder ke mutaabik adjust karo
 import { supabase } from '../../lib/supabase'
+import { shareKeyWithNewMember } from '../../lib/encryption'
 import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
 import { useCall } from '../../context/CallContext'
@@ -10,7 +11,7 @@ import { format } from 'date-fns'
 
 export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, onOpenStarred }) {
   const { user } = useAuth()
-  const { fetchConversations, setActiveConversation, fetchMessages } = useChat()
+  const { fetchConversations, setActiveConversation, fetchMessages, refreshBlockedUsers } = useChat()
   const { startCall } = useCall()
 
   const [mediaFiles, setMediaFiles] = useState([])
@@ -127,6 +128,7 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
       setIsBlocked(true)
     }
     setShowBlockConfirm(false)
+    refreshBlockedUsers?.()
   }
 
   // ── Report ──────────────────────────────────────────
@@ -138,6 +140,7 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
     })
     setIsBlocked(true)
     setShowReportConfirm(false)
+    refreshBlockedUsers?.()
     alert(`${name} has been reported.`)
   }
 
@@ -154,12 +157,15 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
       .select('user_id')
       .eq('conversation_id', conversation.id)
     const existingIds = (existing || []).map(m => m.user_id)
-    const { data } = await supabase
+    let profileQuery = supabase
       .from('profiles')
       .select('id, display_name, avatar_url, status_text')
       .ilike('display_name', `%${q}%`)
-      .not('id', 'in', `(${existingIds.join(',')})`)
       .limit(8)
+    if (existingIds.length > 0) {
+      profileQuery = profileQuery.not('id', 'in', `(${existingIds.join(',')})`)
+    }
+    const { data } = await profileQuery
     setMemberResults(data || [])
     setMemberLoading(false)
   }
@@ -168,10 +174,23 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
     if (addingMember) return
     setAddingMember(true)
     try {
-      await supabase.from('conversation_members').insert({
+      const { error: insertErr } = await supabase.from('conversation_members').insert({
         conversation_id: conversation.id,
         user_id: targetUser.id,
       })
+      if (insertErr) throw insertErr
+
+      // Share the existing group symmetric key with the new member
+      try {
+        await shareKeyWithNewMember({
+          conversationId: conversation.id,
+          newMemberUserId: targetUser.id,
+          myUserId: user.id,
+        })
+      } catch (keyErr) {
+        console.warn('Added member but could not share encryption key:', keyErr)
+      }
+
       setAddMemberSuccess(`${targetUser.display_name} added!`)
       setMemberResults(prev => prev.filter(u => u.id !== targetUser.id))
       setTimeout(() => setAddMemberSuccess(''), 3000)

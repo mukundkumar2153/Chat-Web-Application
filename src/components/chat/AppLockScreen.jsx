@@ -6,10 +6,9 @@ export default function AppLockScreen({ onUnlock }) {
   const [pin, setPin] = useState('')
   const [error, setError] = useState(false)
 
-  // ✅ Fixed: was calling undefined 'verifyAppLockPin', now uses correct 'verifyPin'
-  function handleSubmit(e) {
+  async function handleSubmit(e) {
     e.preventDefault()
-    const ok = verifyPin(pin)
+    const ok = await verifyPin(pin)
     if (ok) {
       markUnlockedThisSession()
       onUnlock()

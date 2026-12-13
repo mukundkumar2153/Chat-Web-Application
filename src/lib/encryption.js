@@ -69,9 +69,20 @@ export async function getConversationKey({ conversationId, myUserId }) {
 
   if (keyErr) console.error('Error fetching conversation key:', keyErr)
 
-  // Auto-heal: If no conversation key row exists for this user yet, distribute key
+  // Auto-heal ONLY if the conversation has NO keys at all yet (legacy unencrypted chat).
+  // Never generate a new key if another member already created one, as that would split-brain the chat.
   if (!row) {
     try {
+      const { data: anyExistingKey } = await supabase
+        .from('conversation_keys')
+        .select('id')
+        .eq('conversation_id', conversationId)
+        .limit(1)
+
+      if (anyExistingKey && anyExistingKey.length > 0) {
+        return null
+      }
+
       const { data: members } = await supabase
         .from('conversation_members')
         .select('user_id')
@@ -136,13 +147,76 @@ export async function shareKeyWithNewMember({ conversationId, newMemberUserId, m
     mySecretKeyBase64: mySecretKey,
   })
 
-  await supabase.from('conversation_keys').insert({
+  const { error: shareErr } = await supabase.from('conversation_keys').upsert({
     conversation_id: conversationId,
     user_id: newMemberUserId,
     wrapped_by: myUserId,
     encrypted_key,
     nonce,
-  })
+  }, { onConflict: 'conversation_id,user_id' })
+  if (shareErr) throw shareErr
+}
+
+/**
+ * Batch-load and unwrap conversation keys for many conversations at once (avoids N+1 queries).
+ * Returns a Map<conversationId, Uint8Array>.
+ */
+export async function batchLoadConversationKeys({ conversationIds, myUserId }) {
+  const result = new Map()
+  if (!conversationIds?.length || !myUserId) return result
+
+  const missingIds = []
+  for (const id of conversationIds) {
+    const cached = getCachedConversationKey(id)
+    if (cached) result.set(id, cached)
+    else missingIds.push(id)
+  }
+
+  if (missingIds.length === 0) return result
+
+  const mySecretKey = getPrivateKey(myUserId)
+  if (!mySecretKey) return result
+
+  const { data: keyRows, error } = await supabase
+    .from('conversation_keys')
+    .select('conversation_id, encrypted_key, nonce, wrapped_by')
+    .eq('user_id', myUserId)
+    .in('conversation_id', missingIds)
+
+  if (error || !keyRows?.length) return result
+
+  const senderIds = [...new Set(keyRows.map(r => r.wrapped_by).filter(Boolean))]
+  let pubKeyMap = {}
+  if (senderIds.length > 0) {
+    const { data: senders } = await supabase
+      .from('profiles')
+      .select('id, public_key')
+      .in('id', senderIds)
+    if (senders) {
+      pubKeyMap = Object.fromEntries(senders.map(s => [s.id, s.public_key]))
+    }
+  }
+
+  for (const row of keyRows) {
+    const senderPub = pubKeyMap[row.wrapped_by]
+    if (!senderPub) continue
+    try {
+      const keyBytes = unwrapKeyForMe({
+        encryptedKeyBase64: row.encrypted_key,
+        nonceBase64: row.nonce,
+        senderPublicKeyBase64: senderPub,
+        mySecretKeyBase64: mySecretKey,
+      })
+      if (keyBytes) {
+        cacheConversationKey(row.conversation_id, keyBytes)
+        result.set(row.conversation_id, keyBytes)
+      }
+    } catch {
+      // Skip undecryptable key row (e.g. wrapped for old public key)
+    }
+  }
+
+  return result
 }
 
 export async function memberHasEncryptionSetUp(userId) {

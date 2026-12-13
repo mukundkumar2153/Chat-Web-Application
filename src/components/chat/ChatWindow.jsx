@@ -284,12 +284,12 @@ function MessageBubble({ msg, isOut, onReply, onDelete, onReact, onToggleStar, m
   )
 }
 
-export default function ChatWindow({ onBack, onOpenContactInfo }) {
+export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setSearchOpen }) {
   const { user, profile, encryptionStatus, resetEncryptionKeys } = useAuth()
   const {
     activeConversation, messages, typingUsers, sendMessage, sendMediaMessage,
     deleteMessage, reactToMessage, toggleStarMessage, sendTypingIndicator, onlineUsers, uploadProgress,
-    otherUserLastReadAt,
+    otherUserLastReadAt, blockedByMeIds, blockedMeIds,
   } = useChat()
   const { startCall } = useCall()
   // read receipt settings — stored in localStorage and updated when settings change
@@ -302,7 +302,9 @@ export default function ChatWindow({ onBack, onOpenContactInfo }) {
   const [dragOver, setDragOver] = useState(false)
   const [lightboxSrc, setLightboxSrc] = useState(null)
   const [fileError, setFileError] = useState('')
-  const [showSearch, setShowSearch] = useState(false)
+  const [localShowSearch, setLocalShowSearch] = useState(false)
+  const showSearch = searchOpen !== undefined ? searchOpen : localShowSearch
+  const setShowSearch = setSearchOpen || setLocalShowSearch
   const [searchTerm, setSearchTerm] = useState('')
   const [searchMatchIdx, setSearchMatchIdx] = useState(0)
 
@@ -324,6 +326,16 @@ export default function ChatWindow({ onBack, onOpenContactInfo }) {
   const conv = activeConversation
   const otherUser = conv?.other_user
   const isOnline = onlineUsers.has(otherUser?.id)
+  const isBlockedByMe = !conv?.is_group && otherUser?.id && blockedByMeIds?.has(otherUser.id)
+  const isBlockedAgainstMe = !conv?.is_group && otherUser?.id && blockedMeIds?.has(otherUser.id)
+  const isChatBlocked = !!(isBlockedByMe || isBlockedAgainstMe)
+
+  useEffect(() => {
+    setShowSearch(false)
+    setSearchTerm('')
+    setReplyTo(null)
+    setFileError('')
+  }, [conv?.id])
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -557,7 +569,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo }) {
         <div style={{ display: 'flex', gap: '4px' }}>
           {!conv.is_group && (
             <>
-              <button className="icon-btn" title="Voice call" onClick={() => startCall(otherUser, conv.id, 'voice')}><Phone size={18} /></button>
+              <button className="icon-btn" title="Voice call" onClick={() => startCall(otherUser, conv.id, 'audio')}><Phone size={18} /></button>
               <button className="icon-btn" title="Video call" onClick={() => startCall(otherUser, conv.id, 'video')}><Video size={18} /></button>
             </>
           )}
@@ -689,7 +701,20 @@ export default function ChatWindow({ onBack, onOpenContactInfo }) {
         <input ref={videoInputRef} type="file" accept="video/*" style={{ display: 'none' }} onChange={handleFileInputChange} />
         <input ref={docInputRef} type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,.csv" style={{ display: 'none' }} onChange={handleFileInputChange} />
 
-        {recording ? (
+        {isChatBlocked ? (
+          <div style={{
+            padding: '12px 16px',
+            textAlign: 'center',
+            fontSize: 13,
+            color: 'var(--text-secondary)',
+            background: 'var(--bg-elevated)',
+            borderRadius: 10,
+          }}>
+            {isBlockedByMe
+              ? 'You blocked this contact. Open Contact Info to unblock and send messages.'
+              : 'You cannot send messages to this user.'}
+          </div>
+        ) : recording ? (
           <div className="recording-row">
             <button className="icon-btn" style={{ color: 'var(--danger)' }} onClick={() => stopRecording(false)} title="Cancel">
               <Trash size={18} />

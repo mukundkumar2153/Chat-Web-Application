@@ -1,15 +1,26 @@
 // WebRTC helper utilities for WaveChat voice/video calls
 // Uses Supabase Realtime as signaling channel
 
+const baseIceServers = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  { urls: 'stun:stun4.l.google.com:19302' },
+  { urls: 'stun:stun.services.mozilla.com' },
+]
+
+if (import.meta.env.VITE_TURN_URL) {
+  baseIceServers.push({
+    urls: import.meta.env.VITE_TURN_URL,
+    ...(import.meta.env.VITE_TURN_USERNAME ? { username: import.meta.env.VITE_TURN_USERNAME } : {}),
+    ...(import.meta.env.VITE_TURN_CREDENTIAL ? { credential: import.meta.env.VITE_TURN_CREDENTIAL } : {}),
+  })
+}
+
 export const ICE_SERVERS = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-    { urls: 'stun:stun.services.mozilla.com' },
-  ],
+  iceServers: baseIceServers,
+  iceCandidatePoolSize: 10,
 }
 
 /**
@@ -64,6 +75,7 @@ export const SIGNAL = {
   ICE: 'ice-candidate',
   HANGUP: 'hangup',
   RING: 'ring',
+  READY: 'ready',
   REJECT: 'reject',
   BUSY: 'busy',
 }

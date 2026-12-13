@@ -50,11 +50,25 @@ export function generateIdentityKeyPair() {
 }
 
 export function storePrivateKey(userId, secretKeyBase64) {
+  if (!isValidSecretKey(secretKeyBase64)) {
+    throw new Error('Invalid private key format')
+  }
   localStorage.setItem(PRIVATE_KEY_STORAGE_PREFIX + userId, secretKeyBase64)
 }
 
+export function isValidSecretKey(secretKeyBase64) {
+  if (!secretKeyBase64 || typeof secretKeyBase64 !== 'string') return false
+  try {
+    const bytes = decodeBase64(secretKeyBase64)
+    return bytes.length === nacl.box.secretKeyLength
+  } catch {
+    return false
+  }
+}
+
 export function getPrivateKey(userId) {
-  return localStorage.getItem(PRIVATE_KEY_STORAGE_PREFIX + userId)
+  const val = localStorage.getItem(PRIVATE_KEY_STORAGE_PREFIX + userId)
+  return isValidSecretKey(val) ? val : null
 }
 
 export function hasPrivateKey(userId) {

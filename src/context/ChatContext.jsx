@@ -2,8 +2,9 @@ import { createContext, useContext, useEffect, useState, useCallback, useRef } f
 import { supabase } from '../lib/supabase'
 import { useAuth } from './AuthContext'
 import { encryptText, decryptText } from '../lib/crypto'
-import { getConversationKey } from '../lib/encryption'
+import { getConversationKey, batchLoadConversationKeys } from '../lib/encryption'
 import { encryptAndUploadFile } from '../lib/media'
+import { getRestoredMessagesMap } from '../lib/localBackupCache'
 
 const ChatContext = createContext({})
 
@@ -23,6 +24,8 @@ export function ChatProvider({ children }) {
   const [uploadProgress, setUploadProgress] = useState(null) // { fileName, percent } | null
   // Tracks when the OTHER user last read this conversation (for WhatsApp-style ticks)
   const [otherUserLastReadAt, setOtherUserLastReadAt] = useState(null)
+  const [blockedByMeIds, setBlockedByMeIds] = useState(new Set())
+  const [blockedMeIds, setBlockedMeIds] = useState(new Set())
 
   const activeConvRef = useRef(null)
   useEffect(() => { activeConvRef.current = activeConversation }, [activeConversation])
@@ -30,15 +33,63 @@ export function ChatProvider({ children }) {
   const conversationIdsRef = useRef(new Set())
   useEffect(() => { conversationIdsRef.current = new Set(conversations.map(c => c.id)) }, [conversations])
 
+  const messagesRef = useRef([])
+  useEffect(() => { messagesRef.current = messages }, [messages])
+
+  const blockedByMeRef = useRef(new Set())
+  useEffect(() => { blockedByMeRef.current = blockedByMeIds }, [blockedByMeIds])
+
+  const fetchConvosTimerRef = useRef(null)
+
+  // ---------- blocked users ----------
+
+  const refreshBlockedUsers = useCallback(async () => {
+    if (!user?.id) {
+      setBlockedByMeIds(new Set())
+      setBlockedMeIds(new Set())
+      return
+    }
+    const { data } = await supabase
+      .from('blocked_users')
+      .select('blocker_id, blocked_id')
+      .or(`blocker_id.eq.${user.id},blocked_id.eq.${user.id}`)
+
+    const byMe = new Set()
+    const againstMe = new Set()
+    for (const row of data || []) {
+      if (row.blocker_id === user.id && row.blocked_id) byMe.add(row.blocked_id)
+      if (row.blocked_id === user.id && row.blocker_id) againstMe.add(row.blocker_id)
+    }
+    setBlockedByMeIds(byMe)
+    setBlockedMeIds(againstMe)
+  }, [user?.id])
+
   // ---------- decryption helpers ----------
 
-  const decryptMessageRow = useCallback(async (row, conversationId) => {
+  const decryptMessageRow = useCallback(async (row, conversationId, restoredMap = null) => {
     const key = await getConversationKey({ conversationId, myUserId: user.id })
-    if (!key) return { ...row, content: UNDECRYPTABLE, thumbnail_data_url: null, _decryptFailed: true }
+    const restored = restoredMap?.get?.(row.id)
 
-    const content = row.content && row.nonce
-      ? (decryptText(row.content, row.nonce, key) ?? UNDECRYPTABLE)
-      : row.content
+    if (!key) {
+      if (restored?.content) {
+        return { ...row, content: restored.content, thumbnail_data_url: null, _restoredFromBackup: true }
+      }
+      return { ...row, content: UNDECRYPTABLE, thumbnail_data_url: null, _decryptFailed: true }
+    }
+
+    let content = row.content
+    let _decryptFailed = false
+    if (row.content && row.nonce) {
+      const plain = decryptText(row.content, row.nonce, key)
+      if (plain !== null) {
+        content = plain
+      } else if (restored?.content) {
+        content = restored.content
+      } else {
+        content = UNDECRYPTABLE
+        _decryptFailed = true
+      }
+    }
 
     let thumbnail_data_url = null
     if (row.thumbnail_ciphertext && row.thumbnail_nonce) {
@@ -47,94 +98,172 @@ export function ChatProvider({ children }) {
 
     let reply_to = row.reply_to
     if (reply_to?.content && reply_to?.nonce) {
-      reply_to = { ...reply_to, content: decryptText(reply_to.content, reply_to.nonce, key) ?? UNDECRYPTABLE }
+      const replyPlain = decryptText(reply_to.content, reply_to.nonce, key)
+      reply_to = {
+        ...reply_to,
+        content: replyPlain ?? restoredMap?.get?.(reply_to.id)?.content ?? UNDECRYPTABLE,
+      }
     }
 
-    return { ...row, content, thumbnail_data_url, reply_to }
+    return { ...row, content, thumbnail_data_url, reply_to, _decryptFailed }
   }, [user])
 
-  // ---------- conversations ----------
+  // ---------- conversations (batched to avoid N+1 query storm) ----------
 
   const fetchConversations = useCallback(async () => {
     if (!user) return
     setLoadingConvos(true)
-    const { data } = await supabase
-      .from('conversation_members')
-      .select(`
-        conversation_id,
-        pinned,
-        last_read_at,
-        conversations (
-          id, name, is_group, group_avatar_url, created_at
-        )
-      `)
-      .eq('user_id', user.id)
-      .order('created_at', { foreignTable: 'conversations', ascending: false })
 
-    if (data) {
-      const enriched = await Promise.all(data.map(async (cm) => {
-        const conv = cm.conversations
-        if (!conv) return null
-        if (!conv.is_group) {
-          const { data: otherMemberRow } = await supabase
-            .from('conversation_members')
-            .select('user_id')
-            .eq('conversation_id', conv.id)
-            .neq('user_id', user.id)
-            .maybeSingle()
+    try {
+      const { data: memberships } = await supabase
+        .from('conversation_members')
+        .select(`
+          conversation_id,
+          pinned,
+          last_read_at,
+          cleared_at,
+          conversations (
+            id, name, is_group, group_avatar_url, created_at
+          )
+        `)
+        .eq('user_id', user.id)
+        .order('created_at', { foreignTable: 'conversations', ascending: false })
 
-          if (otherMemberRow?.user_id) {
-            const { data: prof } = await supabase
+      if (!memberships?.length) {
+        setConversations([])
+        setLoadingConvos(false)
+        return
+      }
+
+      const validMemberships = memberships.filter(cm => cm.conversations?.id)
+      const convIds = validMemberships.map(cm => cm.conversations.id)
+
+      // 1. Batch-fetch all members across user's conversations (for 1:1 other_user + group members_count)
+      const { data: allMembers } = await supabase
+        .from('conversation_members')
+        .select('conversation_id, user_id')
+        .in('conversation_id', convIds)
+
+      const membersByConv = new Map()
+      const otherUserIds = new Set()
+      for (const m of allMembers || []) {
+        if (!membersByConv.has(m.conversation_id)) membersByConv.set(m.conversation_id, [])
+        membersByConv.get(m.conversation_id).push(m.user_id)
+        if (m.user_id !== user.id) otherUserIds.add(m.user_id)
+      }
+
+      // 2. Batch-fetch profiles, nicknames, conversation keys, and recent messages in parallel
+      const otherIdsArr = Array.from(otherUserIds)
+      const [profilesRes, nicknamesRes, keyMap, recentMsgsRes] = await Promise.all([
+        otherIdsArr.length > 0
+          ? supabase
               .from('profiles')
               .select('id, display_name, avatar_url, status_text, last_seen, is_online, public_key')
-              .eq('id', otherMemberRow.user_id)
-              .maybeSingle()
+              .in('id', otherIdsArr)
+          : Promise.resolve({ data: [] }),
+        otherIdsArr.length > 0
+          ? supabase
+              .from('contact_nicknames')
+              .select('contact_id, first_name, last_name')
+              .eq('owner_id', user.id)
+              .in('contact_id', otherIdsArr)
+          : Promise.resolve({ data: [] }),
+        batchLoadConversationKeys({ conversationIds: convIds, myUserId: user.id }),
+        supabase
+          .from('messages')
+          .select('conversation_id, content, nonce, message_type, created_at, sender_id, deleted_at')
+          .in('conversation_id', convIds)
+          .order('created_at', { ascending: false })
+          .limit(Math.max(convIds.length * 10, 120)),
+      ])
 
-            if (prof) {
-              const { data: nick } = await supabase
-                .from('contact_nicknames')
-                .select('first_name, last_name')
-                .eq('owner_id', user.id)
-                .eq('contact_id', prof.id)
-                .maybeSingle()
+      const profileMap = Object.fromEntries((profilesRes.data || []).map(p => [p.id, { ...p }]))
+      for (const nick of nicknamesRes.data || []) {
+        if (profileMap[nick.contact_id] && (nick.first_name || nick.last_name)) {
+          profileMap[nick.contact_id].display_name = `${nick.first_name || ''} ${nick.last_name || ''}`.trim()
+        }
+      }
 
-              if (nick && (nick.first_name || nick.last_name)) {
-                prof.display_name = `${nick.first_name || ''} ${nick.last_name || ''}`.trim()
-              }
-            }
-            conv.other_user = prof || null
-          } else {
-            conv.other_user = null
-          }
+      // Group recent messages by conversation_id (first hit per conv is the latest because of DESC order)
+      const latestMsgByConv = new Map()
+      const msgsByConv = new Map()
+      for (const msg of recentMsgsRes.data || []) {
+        if (!latestMsgByConv.has(msg.conversation_id)) {
+          latestMsgByConv.set(msg.conversation_id, msg)
+        }
+        if (!msgsByConv.has(msg.conversation_id)) msgsByConv.set(msg.conversation_id, [])
+        msgsByConv.get(msg.conversation_id).push(msg)
+      }
+
+      // Compute unread counts; only query DB individually if a conv might have more unread rows than the recent batch
+      const enriched = await Promise.all(validMemberships.map(async (cm) => {
+        const conv = { ...cm.conversations }
+        const memberIds = membersByConv.get(conv.id) || []
+        conv.members_count = memberIds.length
+
+        if (!conv.is_group) {
+          const otherId = memberIds.find(id => id !== user.id)
+          conv.other_user = otherId ? (profileMap[otherId] || null) : null
         }
 
-        const { count } = await supabase
-          .from('messages')
-          .select('id', { count: 'exact', head: true })
-          .eq('conversation_id', conv.id)
-          .gt('created_at', cm.last_read_at || '1970-01-01')
-          .neq('sender_id', user.id)
+        const effectiveReadCutoff = [cm.last_read_at, cm.cleared_at]
+          .filter(Boolean)
+          .sort((a, b) => new Date(a) - new Date(b))
+          .pop() || '1970-01-01'
 
-        const { data: lastMsgRaw } = await supabase
-          .from('messages')
-          .select('content, nonce, message_type, created_at, sender_id, deleted_at')
-          .eq('conversation_id', conv.id)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle()
+        // Check unread count via lightweight head query when needed
+        const recentForConv = msgsByConv.get(conv.id) || []
+        let unreadCount = 0
+        if (recentForConv.length > 0 && new Date(recentForConv[recentForConv.length - 1].created_at) <= new Date(effectiveReadCutoff)) {
+          // Entire unread window is contained in our single batch fetch!
+          unreadCount = recentForConv.filter(
+            m => m.sender_id !== user.id && new Date(m.created_at) > new Date(effectiveReadCutoff)
+          ).length
+        } else if (recentForConv.length > 0) {
+          const { count } = await supabase
+            .from('messages')
+            .select('id', { count: 'exact', head: true })
+            .eq('conversation_id', conv.id)
+            .gt('created_at', effectiveReadCutoff)
+            .neq('sender_id', user.id)
+          unreadCount = count || 0
+        }
+
+        let lastMsgRaw = latestMsgByConv.get(conv.id) || null
+        if (!lastMsgRaw) {
+          const { data: fallbackLast } = await supabase
+            .from('messages')
+            .select('content, nonce, message_type, created_at, sender_id, deleted_at')
+            .eq('conversation_id', conv.id)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+          lastMsgRaw = fallbackLast || null
+        }
+
+        // Respect cleared_at so cleared chats don't keep showing old message previews
+        if (lastMsgRaw && cm.cleared_at && new Date(lastMsgRaw.created_at) <= new Date(cm.cleared_at)) {
+          lastMsgRaw = null
+        }
 
         let lastMsg = lastMsgRaw
         if (lastMsgRaw && !lastMsgRaw.deleted_at) {
-          const key = await getConversationKey({ conversationId: conv.id, myUserId: user.id })
+          const key = keyMap.get(conv.id) ?? await getConversationKey({ conversationId: conv.id, myUserId: user.id })
           if (key && lastMsgRaw.content && lastMsgRaw.nonce) {
-            lastMsg = { ...lastMsgRaw, content: decryptText(lastMsgRaw.content, lastMsgRaw.nonce, key) ?? UNDECRYPTABLE }
+            lastMsg = {
+              ...lastMsgRaw,
+              content: decryptText(lastMsgRaw.content, lastMsgRaw.nonce, key) ?? UNDECRYPTABLE,
+            }
+          } else if (lastMsgRaw.nonce) {
+            // Never expose raw base64 ciphertext in sidebar preview when key is unavailable
+            lastMsg = { ...lastMsgRaw, content: UNDECRYPTABLE }
           }
         }
 
         return {
           ...conv,
           pinned: cm.pinned,
-          unread_count: count || 0,
+          unread_count: unreadCount,
           last_message: lastMsg || null,
         }
       }))
@@ -147,22 +276,33 @@ export function ChatProvider({ children }) {
         const bTime = b.last_message?.created_at || b.created_at
         return new Date(bTime) - new Date(aTime)
       }))
+    } finally {
+      setLoadingConvos(false)
     }
-    setLoadingConvos(false)
   }, [user])
+
+  const scheduleFetchConversations = useCallback(() => {
+    if (fetchConvosTimerRef.current) clearTimeout(fetchConvosTimerRef.current)
+    fetchConvosTimerRef.current = setTimeout(() => {
+      fetchConversations()
+    }, 250)
+  }, [fetchConversations])
 
   // ---------- messages ----------
 
   const fetchMessages = useCallback(async (conversationId) => {
-    if (!conversationId) return
+    if (!conversationId || !user) return
     setLoadingMessages(true)
 
-    const { data: memberRow } = await supabase
-      .from('conversation_members')
-      .select('cleared_at')
-      .eq('conversation_id', conversationId)
-      .eq('user_id', user.id)
-      .maybeSingle()
+    const [{ data: memberRow }, restoredMap] = await Promise.all([
+      supabase
+        .from('conversation_members')
+        .select('cleared_at')
+        .eq('conversation_id', conversationId)
+        .eq('user_id', user.id)
+        .maybeSingle(),
+      getRestoredMessagesMap(conversationId),
+    ])
 
     let query = supabase
       .from('messages')
@@ -183,7 +323,6 @@ export function ChatProvider({ children }) {
     const { data: rawMessages } = await query
     const rows = rawMessages || []
 
-    // Collect all referenced user IDs for a single batch profile query
     const userIds = new Set()
     rows.forEach(m => {
       if (m.sender_id) userIds.add(m.sender_id)
@@ -215,7 +354,9 @@ export function ChatProvider({ children }) {
       }))
     }))
 
-    const decrypted = await Promise.all(populatedData.map(row => decryptMessageRow(row, conversationId)))
+    const decrypted = await Promise.all(
+      populatedData.map(row => decryptMessageRow(row, conversationId, restoredMap))
+    )
     setMessages(decrypted)
     setLoadingMessages(false)
 
@@ -226,8 +367,9 @@ export function ChatProvider({ children }) {
       .eq('conversation_id', conversationId)
       .eq('user_id', user.id)
 
-    // Fetch the other member's last_read_at (for tick coloring)
-    if (!activeConvRef.current?.is_group) {
+    if (activeConvRef.current?.is_group) {
+      setOtherUserLastReadAt(null)
+    } else {
       const { data: otherMember } = await supabase
         .from('conversation_members')
         .select('last_read_at')
@@ -238,9 +380,29 @@ export function ChatProvider({ children }) {
     }
   }, [user, decryptMessageRow])
 
+  // ---------- blocking check helper ----------
+
+  function checkBlockedForConversation(conversationId) {
+    const conv = activeConvRef.current?.id === conversationId
+      ? activeConvRef.current
+      : conversations.find(c => c.id === conversationId)
+    if (!conv || conv.is_group || !conv.other_user?.id) return null
+    const targetId = conv.other_user.id
+    if (blockedByMeIds.has(targetId)) {
+      return new Error('You blocked this contact. Unblock them in Contact Info to send messages.')
+    }
+    if (blockedMeIds.has(targetId)) {
+      return new Error('You cannot send messages to this user.')
+    }
+    return null
+  }
+
   // ---------- send text ----------
 
   const sendMessage = useCallback(async ({ conversationId, content, type = 'text', replyToId = null }) => {
+    const blockErr = checkBlockedForConversation(conversationId)
+    if (blockErr) return { error: blockErr }
+
     const key = await getConversationKey({ conversationId, myUserId: user.id })
     if (!key) return { error: new Error('Encryption key unavailable for this conversation') }
 
@@ -260,7 +422,7 @@ export function ChatProvider({ children }) {
         *,
         profiles:sender_id (id, display_name, avatar_url),
         reply_to:reply_to_id (
-          id, content, nonce, message_type,
+          id, content, nonce, message_type, sender_id,
           profiles:sender_id (display_name)
         ),
         message_reactions (id, emoji, user_id)
@@ -272,11 +434,14 @@ export function ChatProvider({ children }) {
       setMessages(prev => prev.some(m => m.id === decrypted.id) ? prev : [...prev, decrypted])
     }
     return { data, error }
-  }, [user, decryptMessageRow])
+  }, [user, decryptMessageRow, conversations, blockedByMeIds, blockedMeIds])
 
   // ---------- send media (image / video / document / voice) ----------
 
   const sendMediaMessage = useCallback(async ({ conversationId, file, replyToId = null }) => {
+    const blockErr = checkBlockedForConversation(conversationId)
+    if (blockErr) return { error: blockErr }
+
     const key = await getConversationKey({ conversationId, myUserId: user.id })
     if (!key) return { error: new Error('Encryption key unavailable for this conversation') }
 
@@ -319,7 +484,7 @@ export function ChatProvider({ children }) {
       .select(`
         *,
         profiles:sender_id (id, display_name, avatar_url),
-        reply_to:reply_to_id (id, content, nonce, message_type, profiles:sender_id (display_name)),
+        reply_to:reply_to_id (id, content, nonce, message_type, sender_id, profiles:sender_id (display_name)),
         message_reactions (id, emoji, user_id)
       `)
       .single()
@@ -331,13 +496,14 @@ export function ChatProvider({ children }) {
       setMessages(prev => prev.some(m => m.id === decrypted.id) ? prev : [...prev, decrypted])
     }
     return { data, error }
-  }, [user, decryptMessageRow])
+  }, [user, decryptMessageRow, conversations, blockedByMeIds, blockedMeIds])
 
   const deleteMessage = useCallback(async (messageId) => {
     await supabase.from('messages').update({ deleted_at: new Date().toISOString() }).eq('id', messageId)
     setMessages(prev => prev.map(m => m.id === messageId ? { ...m, deleted_at: new Date().toISOString() } : m))
   }, [])
 
+  // Incremental state update for reactions (avoids re-fetching & re-decrypting all messages)
   const reactToMessage = useCallback(async (messageId, emoji) => {
     const existing = await supabase
       .from('message_reactions')
@@ -349,11 +515,26 @@ export function ChatProvider({ children }) {
 
     if (existing.data) {
       await supabase.from('message_reactions').delete().eq('id', existing.data.id)
+      setMessages(prev => prev.map(m => m.id === messageId
+        ? { ...m, message_reactions: (m.message_reactions || []).filter(r => r.id !== existing.data.id) }
+        : m
+      ))
     } else {
-      await supabase.from('message_reactions').insert({ message_id: messageId, user_id: user.id, emoji })
+      const { data: inserted } = await supabase
+        .from('message_reactions')
+        .insert({ message_id: messageId, user_id: user.id, emoji })
+        .select('id, emoji, user_id')
+        .single()
+      if (inserted) {
+        setMessages(prev => prev.map(m => {
+          if (m.id !== messageId) return m
+          const cur = m.message_reactions || []
+          if (cur.some(r => r.id === inserted.id)) return m
+          return { ...m, message_reactions: [...cur, inserted] }
+        }))
+      }
     }
-    fetchMessages(activeConvRef.current?.id)
-  }, [user, fetchMessages])
+  }, [user])
 
   const togglePinConversation = useCallback(async (conversationId, pinned) => {
     await supabase
@@ -382,7 +563,7 @@ export function ChatProvider({ children }) {
     fetchConversations()
   }, [user, fetchConversations])
 
-  // ---------- realtime ----------
+  // ---------- realtime (active conversation) ----------
 
   useEffect(() => {
     if (!user || !activeConversation) return
@@ -396,6 +577,7 @@ export function ChatProvider({ children }) {
         filter: `conversation_id=eq.${activeConversation.id}`,
       }, async (payload) => {
         if (payload.new.sender_id === user.id) return
+        if (blockedByMeRef.current.has(payload.new.sender_id)) return
         const { data: msgData } = await supabase
           .from('messages')
           .select(`*, reply_to:reply_to_id (id, content, nonce, message_type, sender_id), message_reactions (id, emoji, user_id)`)
@@ -407,7 +589,7 @@ export function ChatProvider({ children }) {
           const decrypted = await decryptMessageRow(fullMsg, activeConversation.id)
           setMessages(prev => prev.some(m => m.id === decrypted.id) ? prev : [...prev, decrypted])
         }
-        fetchConversations()
+        scheduleFetchConversations()
       })
       .on('postgres_changes', {
         event: 'UPDATE',
@@ -415,14 +597,37 @@ export function ChatProvider({ children }) {
         table: 'messages',
         filter: `conversation_id=eq.${activeConversation.id}`,
       }, (payload) => {
-        setMessages(prev => prev.map(m => m.id === payload.new.id ? { ...m, deleted_at: payload.new.deleted_at } : m))
+        setMessages(prev => prev.map(m => m.id === payload.new.id
+          ? { ...m, deleted_at: payload.new.deleted_at, starred_by: payload.new.starred_by ?? m.starred_by }
+          : m
+        ))
       })
       .on('postgres_changes', {
-        event: '*',
+        event: 'INSERT',
         schema: 'public',
         table: 'message_reactions',
-      }, () => {
-        if (activeConversation?.id) fetchMessages(activeConversation.id)
+      }, (payload) => {
+        const reaction = payload.new
+        if (!reaction || !messagesRef.current.some(m => m.id === reaction.message_id)) return
+        setMessages(prev => prev.map(m => {
+          if (m.id !== reaction.message_id) return m
+          const cur = m.message_reactions || []
+          if (cur.some(r => r.id === reaction.id)) return m
+          return { ...m, message_reactions: [...cur, { id: reaction.id, emoji: reaction.emoji, user_id: reaction.user_id }] }
+        }))
+      })
+      .on('postgres_changes', {
+        event: 'DELETE',
+        schema: 'public',
+        table: 'message_reactions',
+      }, (payload) => {
+        const oldReaction = payload.old
+        if (!oldReaction?.id) return
+        setMessages(prev => prev.map(m => {
+          const cur = m.message_reactions || []
+          if (!cur.some(r => r.id === oldReaction.id)) return m
+          return { ...m, message_reactions: cur.filter(r => r.id !== oldReaction.id) }
+        }))
       })
       .on('postgres_changes', {
         event: 'UPDATE',
@@ -430,13 +635,13 @@ export function ChatProvider({ children }) {
         table: 'conversation_members',
         filter: `conversation_id=eq.${activeConversation.id}`,
       }, (payload) => {
-        // When the OTHER user updates last_read_at, update our tick coloring
         if (payload.new.user_id !== user.id && payload.new.last_read_at) {
           setOtherUserLastReadAt(payload.new.last_read_at)
         }
       })
       .on('broadcast', { event: 'typing' }, (payload) => {
         if (payload.payload.user_id === user.id) return
+        if (blockedByMeRef.current.has(payload.payload.user_id)) return
         setTypingUsers(prev => ({ ...prev, [payload.payload.user_id]: payload.payload.display_name }))
         setTimeout(() => {
           setTypingUsers(prev => { const n = { ...prev }; delete n[payload.payload.user_id]; return n })
@@ -445,7 +650,7 @@ export function ChatProvider({ children }) {
       .subscribe()
 
     return () => supabase.removeChannel(channel)
-  }, [user, activeConversation, decryptMessageRow, fetchConversations])
+  }, [user, activeConversation, decryptMessageRow, scheduleFetchConversations])
 
   // ---------- global listener (updates sidebar even for chats not currently open) ----------
 
@@ -456,18 +661,26 @@ export function ChatProvider({ children }) {
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (payload) => {
         const convId = payload.new.conversation_id
         if (!conversationIdsRef.current.has(convId)) return
-        fetchConversations()
+        if (blockedByMeRef.current.has(payload.new.sender_id)) return
+        scheduleFetchConversations()
       })
       .on('postgres_changes', {
         event: 'INSERT', schema: 'public', table: 'conversation_members', filter: `user_id=eq.${user.id}`,
       }, () => {
-        // I was just added to a (new) conversation — pull it into the sidebar
-        fetchConversations()
+        scheduleFetchConversations()
+      })
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'blocked_users',
+      }, () => {
+        refreshBlockedUsers()
       })
       .subscribe()
 
-    return () => supabase.removeChannel(channel)
-  }, [user, fetchConversations])
+    return () => {
+      if (fetchConvosTimerRef.current) clearTimeout(fetchConvosTimerRef.current)
+      supabase.removeChannel(channel)
+    }
+  }, [user, scheduleFetchConversations, refreshBlockedUsers])
 
   // ---------- presence ----------
 
@@ -499,12 +712,18 @@ export function ChatProvider({ children }) {
   }, [user])
 
   useEffect(() => {
-    if (user) fetchConversations()
-  }, [user, fetchConversations])
+    if (user) {
+      fetchConversations()
+      refreshBlockedUsers()
+    }
+  }, [user, fetchConversations, refreshBlockedUsers])
 
   useEffect(() => {
     if (activeConversation) fetchMessages(activeConversation.id)
-    else setMessages([])
+    else {
+      setMessages([])
+      setOtherUserLastReadAt(null)
+    }
   }, [activeConversation, fetchMessages])
 
   return (
@@ -518,6 +737,9 @@ export function ChatProvider({ children }) {
       searchQuery, setSearchQuery,
       uploadProgress,
       otherUserLastReadAt,
+      blockedByMeIds,
+      blockedMeIds,
+      refreshBlockedUsers,
       fetchConversations,
       fetchMessages,
       sendMessage,

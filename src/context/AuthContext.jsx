@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import {
-  generateIdentityKeyPair, storePrivateKey, getPrivateKey, hasPrivateKey,
+  generateIdentityKeyPair, storePrivateKey, getPrivateKey, hasPrivateKey, clearKeyCache,
 } from '../lib/crypto'
 
 const AuthContext = createContext({})
@@ -99,6 +99,7 @@ export function AuthProvider({ children }) {
   }
 
   async function signOut() {
+    clearKeyCache()
     await supabase.auth.signOut()
   }
 

@@ -35,7 +35,7 @@ export default function MainLayout() {
 
       if (e.ctrlKey && e.key === 'n') { e.preventDefault(); setShowNewChat(true) }
       if (e.ctrlKey && e.key === 'g') { e.preventDefault(); setShowNewGroup(true) }
-      if (e.ctrlKey && e.key === ',') { e.preventDefault(); setShowSettings(true); setActiveTab('settings') }
+      if (e.ctrlKey && e.key === ',') { e.preventDefault(); setShowSettings(true) }
       if (e.ctrlKey && e.shiftKey && e.key === 'M') { e.preventDefault(); markAllAsRead?.() }
 
       // Alt+↑/↓ navigate conversations
@@ -55,7 +55,7 @@ export default function MainLayout() {
       // Ctrl+Enter also sends message (handled inside ChatWindow textarea onKeyDown too)
       // Escape — close modals / settings
       if (e.key === 'Escape') {
-        if (showSettings) { setShowSettings(false); setActiveTab('chats') }
+        if (showSettings) { setShowSettings(false) }
         else if (showNewChat) setShowNewChat(false)
         else if (showNewGroup) setShowNewGroup(false)
         else if (showStarred) setShowStarred(false)
@@ -72,17 +72,17 @@ export default function MainLayout() {
       {/* Sidebar */}
       <Sidebar
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={(tab) => { setActiveTab(tab); setShowSettings(false) }}
         onNewChat={() => setShowNewChat(true)}
         onNewGroup={() => setShowNewGroup(true)}
-        onOpenSettings={() => { setShowSettings(true); setActiveTab('settings') }}
+        onOpenSettings={() => setShowSettings(true)}
         onOpenStarred={() => setShowStarred(true)}
       />
 
       {/* Main content area */}
       <div className="main-content">
         {showSettings ? (
-          <SettingsPage onBack={() => { setShowSettings(false); setActiveTab('chats') }} />
+          <SettingsPage onBack={() => setShowSettings(false)} />
         ) : (
           <ChatWindow
             onBack={() => setActiveConversation(null)}

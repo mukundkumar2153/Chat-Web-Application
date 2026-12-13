@@ -1,105 +1,181 @@
 import { supabase } from './supabase'
-import { getPrivateKey, storePrivateKey, generateIdentityKeyPair, wrapKeyForMember, unwrapKeyForMe } from './crypto'
+import {
+  getPrivateKey, storePrivateKey, isValidSecretKey,
+  generateIdentityKeyPair, wrapKeyForMember, unwrapKeyForMe,
+} from './crypto'
+
+function generateSessionId() {
+  const bytes = new Uint8Array(16)
+  window.crypto.getRandomValues(bytes)
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return `qr_${hex}`
+}
 
 /**
  * Primary device starts a QR linking session.
- * Subscribes to a temporary realtime channel and listens for incoming pairing requests.
+ * Subscribes to a temporary realtime channel and awaits explicit user approval before transferring keys.
  */
-export function startPrimaryQRSession({ user, onDeviceRequest, onDeviceLinked }) {
-  const sessionId = `qr_${user.id}_${Date.now()}_${Math.floor(Math.random() * 10000)}`
+export function startPrimaryQRSession({ user, profile, onDeviceRequest, onDeviceLinked, onError }) {
+  const sessionId = generateSessionId()
+  const expiresAt = Date.now() + 60_000
   const primarySecretKey = getPrivateKey(user.id)
+  const primaryPublicKey = profile?.public_key
+
+  if (!primarySecretKey || !primaryPublicKey) {
+    onError?.(new Error('Encryption identity is missing on this device.'))
+  }
 
   const channel = supabase.channel(`qr-link:${sessionId}`)
 
   channel
     .on('broadcast', { event: 'request-link' }, async (payload) => {
-      const { secondaryPublicKey, deviceName, deviceId } = payload.payload || {}
-      if (!secondaryPublicKey || !primarySecretKey) return
-
-      onDeviceRequest?.({ deviceName, deviceId })
-
-      // Device-to-device encrypted key transfer:
-      // Encrypt primary device's private key for secondary device's public key
-      const { encrypted_key, nonce } = wrapKeyForMember({
-        conversationKeyBytes: new TextEncoder().encode(primarySecretKey),
-        recipientPublicKeyBase64: secondaryPublicKey,
-        mySecretKeyBase64: primarySecretKey,
-      })
-
-      // Send encrypted key back to secondary device
-      await channel.send({
-        type: 'broadcast',
-        event: 'approve-link',
-        payload: {
-          encryptedPrivateKey: encrypted_key,
-          nonce,
-          primaryPublicKey: user.public_key || payload.payload.primaryPublicKey,
-        },
-      })
-
-      // Save to linked_devices table in Supabase
-      try {
-        await supabase.from('linked_devices').upsert({
-          user_id: user.id,
-          device_id: deviceId || `dev_${Date.now()}`,
-          device_name: deviceName || 'Web Browser',
-          public_key: secondaryPublicKey,
-          linked_at: new Date().toISOString(),
-          last_active: new Date().toISOString(),
+      const { secondaryPublicKey, deviceName, deviceId, needsSession } = payload.payload || {}
+      if (!secondaryPublicKey || !primarySecretKey || !primaryPublicKey) return
+      if (Date.now() > expiresAt) {
+        await channel.send({
+          type: 'broadcast',
+          event: 'reject-link',
+          payload: { reason: 'QR session expired. Please reload QR on your primary device.' },
         })
-      } catch (err) {
-        console.error('Error recording linked device:', err)
+        return
       }
 
-      onDeviceLinked?.({ deviceName, deviceId })
+      const approve = async () => {
+        let sessionTokens = null
+        if (needsSession) {
+          const { data } = await supabase.auth.getSession()
+          if (data?.session?.access_token && data?.session?.refresh_token) {
+            sessionTokens = {
+              access_token: data.session.access_token,
+              refresh_token: data.session.refresh_token,
+            }
+          }
+        }
+
+        const transferPayload = JSON.stringify({
+          privateKey: primarySecretKey,
+          session: sessionTokens,
+        })
+
+        // Device-to-device encrypted key (+ optional session) transfer via X25519 nacl.box
+        const { encrypted_key, nonce } = wrapKeyForMember({
+          conversationKeyBytes: new TextEncoder().encode(transferPayload),
+          recipientPublicKeyBase64: secondaryPublicKey,
+          mySecretKeyBase64: primarySecretKey,
+        })
+
+        await channel.send({
+          type: 'broadcast',
+          event: 'approve-link',
+          payload: {
+            encryptedPrivateKey: encrypted_key,
+            nonce,
+            primaryPublicKey,
+          },
+        })
+
+        try {
+          await supabase.from('linked_devices').upsert({
+            user_id: user.id,
+            device_id: deviceId || `dev_${Date.now()}`,
+            device_name: deviceName || 'Web Browser',
+            public_key: secondaryPublicKey,
+            linked_at: new Date().toISOString(),
+            last_active: new Date().toISOString(),
+          })
+        } catch (err) {
+          console.error('Error recording linked device:', err)
+        }
+
+        onDeviceLinked?.({ deviceName, deviceId })
+      }
+
+      const reject = async () => {
+        await channel.send({
+          type: 'broadcast',
+          event: 'reject-link',
+          payload: { reason: 'Device linking was declined on the primary device.' },
+        })
+      }
+
+      onDeviceRequest?.({ deviceName, deviceId, approve, reject })
     })
     .subscribe()
 
   return {
     sessionId,
+    expiresAt,
     qrData: JSON.stringify({
       sessionId,
       userId: user.id,
-      displayName: user.user_metadata?.display_name || user.email || 'WaveChat User',
+      displayName: profile?.display_name || user.email || 'WaveChat User',
+      expiresAt,
     }),
     cleanup: () => supabase.removeChannel(channel),
   }
 }
 
 /**
- * Secondary device scans QR code and requests private key transfer.
+ * Secondary device scans QR code and requests private key (+ optional session) transfer.
  */
-export function scanAndConnectDevice({ qrDataString, deviceName, onSuccess, onError }) {
+export function scanAndConnectDevice({ qrDataString, deviceName, needsSession = false, onSuccess, onError }) {
   let parsed
   try {
     parsed = typeof qrDataString === 'string' ? JSON.parse(qrDataString) : qrDataString
   } catch {
     onError?.(new Error('Invalid QR code scanned'))
-    return
+    return () => {}
   }
 
-  const { sessionId, userId } = parsed
+  const { sessionId, userId, expiresAt } = parsed || {}
   if (!sessionId || !userId) {
     onError?.(new Error('Invalid WaveChat QR payload'))
-    return
+    return () => {}
   }
 
-  // Generate temporary keypair for secure transport
+  if (expiresAt && Date.now() > expiresAt) {
+    onError?.(new Error('QR code expired. Reload the QR code on your primary device and try again.'))
+    return () => {}
+  }
+
+  const resolvedDeviceName = deviceName || (navigator.userAgent.includes('Mobile') ? 'Mobile Browser' : 'Desktop Browser')
+
   const tempKeypair = generateIdentityKeyPair()
-  const deviceId = `dev_${Date.now()}_${Math.floor(Math.random() * 1000)}`
+  const idBytes = new Uint8Array(6)
+  window.crypto.getRandomValues(idBytes)
+  const deviceId = `dev_${Date.now()}_${Array.from(idBytes, b => b.toString(16).padStart(2, '0')).join('')}`
 
   const channel = supabase.channel(`qr-link:${sessionId}`)
+  let settled = false
+
+  const timeoutId = setTimeout(() => {
+    if (settled) return
+    settled = true
+    supabase.removeChannel(channel)
+    onError?.(new Error('Linking request timed out. Make sure your primary device approved the prompt.'))
+  }, 45_000)
+
+  function finishError(err) {
+    if (settled) return
+    settled = true
+    clearTimeout(timeoutId)
+    supabase.removeChannel(channel)
+    onError?.(err)
+  }
 
   channel
-    .on('broadcast', { event: 'approve-link' }, (payload) => {
+    .on('broadcast', { event: 'reject-link' }, (payload) => {
+      finishError(new Error(payload.payload?.reason || 'Linking request declined'))
+    })
+    .on('broadcast', { event: 'approve-link' }, async (payload) => {
+      if (settled) return
       const { encryptedPrivateKey, nonce, primaryPublicKey } = payload.payload || {}
-      if (!encryptedPrivateKey || !nonce) {
-        onError?.(new Error('Failed to receive encrypted credentials'))
+      if (!encryptedPrivateKey || !nonce || !primaryPublicKey) {
+        finishError(new Error('Failed to receive encrypted credentials'))
         return
       }
 
       try {
-        // Decrypt the transferred private key using secondary device's temp keypair
         const decryptedBytes = unwrapKeyForMe({
           encryptedKeyBase64: encryptedPrivateKey,
           nonceBase64: nonce,
@@ -111,31 +187,68 @@ export function scanAndConnectDevice({ qrDataString, deviceName, onSuccess, onEr
           throw new Error('Key decryption failed during device pairing')
         }
 
-        const privateKeyStr = new TextDecoder().decode(decryptedBytes)
+        const decodedText = new TextDecoder().decode(decryptedBytes)
+        let privateKeyStr = decodedText
+        let sessionTokens = null
+
+        try {
+          const obj = JSON.parse(decodedText)
+          if (obj && typeof obj === 'object' && obj.privateKey) {
+            privateKeyStr = obj.privateKey
+            sessionTokens = obj.session || null
+          }
+        } catch {
+          // Legacy plain base64 secret key format
+        }
+
+        if (!isValidSecretKey(privateKeyStr)) {
+          throw new Error('Received invalid encryption key')
+        }
+
         storePrivateKey(userId, privateKeyStr)
 
+        if (needsSession) {
+          const { data: current } = await supabase.auth.getSession()
+          if (current?.session?.user?.id !== userId) {
+            if (!sessionTokens?.access_token || !sessionTokens?.refresh_token) {
+              throw new Error('Primary device did not share an active login session')
+            }
+            const { error: sessErr } = await supabase.auth.setSession({
+              access_token: sessionTokens.access_token,
+              refresh_token: sessionTokens.refresh_token,
+            })
+            if (sessErr) throw sessErr
+          }
+        }
+
+        settled = true
+        clearTimeout(timeoutId)
         supabase.removeChannel(channel)
         onSuccess?.({ userId, privateKey: privateKeyStr })
       } catch (err) {
-        onError?.(err)
+        finishError(err)
       }
     })
     .subscribe(async (status) => {
       if (status === 'SUBSCRIBED') {
-        // Send request to primary device
         await channel.send({
           type: 'broadcast',
           event: 'request-link',
           payload: {
             secondaryPublicKey: tempKeypair.publicKey,
-            deviceName: deviceName || navigator.userAgent.includes('Mobile') ? 'Mobile Browser' : 'Desktop Browser',
+            deviceName: resolvedDeviceName,
             deviceId,
+            needsSession,
           },
         })
       }
     })
 
-  return () => supabase.removeChannel(channel)
+  return () => {
+    settled = true
+    clearTimeout(timeoutId)
+    supabase.removeChannel(channel)
+  }
 }
 
 /**
