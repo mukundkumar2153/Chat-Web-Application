@@ -13,6 +13,8 @@ import { useCall } from '../../context/CallContext'
 import Avatar from '../ui/Avatar'
 import MediaBubble from './MediaBubble'
 import Lightbox from './Lightbox'
+import ForwardMessageModal from './ForwardMessageModal'
+import ConfirmDialog from './ConfirmDialog'
 import { validateFile } from '../../lib/media'
 import { format, isToday, isYesterday, isSameDay } from 'date-fns'
 
@@ -42,18 +44,101 @@ function EncryptionBanner() {
   )
 }
 
-function EncryptionKeyMissingBanner({ userId, onReset, onReinitConv }) {
+function EncryptionKeyMissingBanner({ userId, isDeviceKeyMissing, onReset, onReinitConv, onReinitAll, onCleared }) {
   const [showPassphraseModal, setShowPassphraseModal] = useState(false)
   const [showQRScanModal, setShowQRScanModal] = useState(false)
+  const [showResetConfirm, setShowResetConfirm] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const [bannerError, setBannerError] = useState('')
 
-  async function handleReset() {
-    if (!window.confirm('Resetting encryption key will allow sending new messages, but old messages will stay unreadable. Continue?')) return
+  async function confirmReset() {
     setResetting(true)
-    const res = await onReset()
-    if (!res?.error && onReinitConv) await onReinitConv()
-    setResetting(false)
-    window.location.reload()
+    setBannerError('')
+    try {
+      const res = await onReset()
+      if (res?.error) {
+        setBannerError(res.error.message || 'Could not reset encryption key.')
+        setResetting(false)
+        setShowResetConfirm(false)
+        return
+      }
+      const rotRes = onReinitAll
+        ? await onReinitAll()
+        : onReinitConv
+          ? await onReinitConv()
+          : null
+      if (rotRes?.error) {
+        setBannerError(rotRes.error.message || 'Could not update chat encryption keys.')
+        setShowResetConfirm(false)
+        return
+      }
+      setShowResetConfirm(false)
+      onCleared?.()
+    } catch (e) {
+      setBannerError(e.message || 'Could not reset encryption key.')
+    } finally {
+      setResetting(false)
+    }
+  }
+
+  async function handleRefreshChatKey() {
+    setResetting(true)
+    setBannerError('')
+    try {
+      const res = await onReinitConv?.()
+      if (res?.error) {
+        setBannerError(res.error.message || 'Could not refresh chat encryption key.')
+      } else {
+        onCleared?.()
+      }
+    } finally {
+      setResetting(false)
+    }
+  }
+
+  if (!isDeviceKeyMissing) {
+    return (
+      <div style={{
+        margin: '12px 16px',
+        padding: '16px',
+        borderRadius: '12px',
+        background: 'rgba(124, 92, 252, 0.12)',
+        border: '1px solid rgba(124, 92, 252, 0.35)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+      }}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+          <span style={{ fontSize: 18 }}>🔐</span>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-primary)', marginBottom: 4 }}>
+              Chat Encryption Key Out of Sync
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              This chat uses an older encryption key (for example, after a key reset on another device). Refresh it to send new end-to-end encrypted messages.
+            </div>
+          </div>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <button
+            type="button"
+            onClick={handleRefreshChatKey}
+            disabled={resetting}
+            style={{
+              padding: '8px 14px', borderRadius: 8, border: 'none',
+              background: 'var(--accent)', color: 'white', fontWeight: 600,
+              fontSize: 12, cursor: resetting ? 'not-allowed' : 'pointer',
+              display: 'flex', alignItems: 'center', gap: 6,
+            }}
+          >
+            <RefreshCw size={14} /> {resetting ? 'Refreshing...' : 'Refresh Chat Key'}
+          </button>
+        </div>
+        {bannerError && (
+          <div style={{ fontSize: 12, color: '#ef4444' }}>{bannerError}</div>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -74,13 +159,14 @@ function EncryptionKeyMissingBanner({ userId, onReset, onReinitConv }) {
             Encryption Key Missing on this Device
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-            Your E2E private key is missing on this browser. Choose an option below to restore your access:
+            Your E2E private key is not stored in this browser yet, so new messages cannot be encrypted until you restore or reset it. Choose an option below:
           </div>
         </div>
       </div>
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
         <button
+          type="button"
           onClick={() => setShowPassphraseModal(true)}
           style={{
             padding: '8px 14px', borderRadius: 8, border: 'none',
@@ -92,6 +178,7 @@ function EncryptionKeyMissingBanner({ userId, onReset, onReinitConv }) {
         </button>
 
         <button
+          type="button"
           onClick={() => setShowQRScanModal(true)}
           style={{
             padding: '8px 14px', borderRadius: 8, border: '1px solid var(--border)',
@@ -103,7 +190,8 @@ function EncryptionKeyMissingBanner({ userId, onReset, onReinitConv }) {
         </button>
 
         <button
-          onClick={handleReset}
+          type="button"
+          onClick={() => setShowResetConfirm(true)}
           disabled={resetting}
           style={{
             padding: '8px 14px', borderRadius: 8, border: '1px solid rgba(239, 68, 68, 0.4)',
@@ -114,6 +202,22 @@ function EncryptionKeyMissingBanner({ userId, onReset, onReinitConv }) {
           <RefreshCw size={14} /> {resetting ? 'Resetting...' : 'Reset Key'}
         </button>
       </div>
+
+      {bannerError && (
+        <div style={{ fontSize: 12, color: '#ef4444' }}>{bannerError}</div>
+      )}
+
+      {showResetConfirm && (
+        <ConfirmDialog
+          title="Reset Encryption Key?"
+          message="This creates a fresh end-to-end encryption key for this device and updates all your chats so you can send new encrypted messages right away. Old messages sent with the previous key will remain unreadable."
+          confirmLabel="Reset & Start Chatting"
+          danger
+          loading={resetting}
+          onConfirm={confirmReset}
+          onCancel={() => setShowResetConfirm(false)}
+        />
+      )}
 
       {showPassphraseModal && (
         <PassphraseRecoveryModal
@@ -170,7 +274,7 @@ function ReactionBar({ reactions, myId, onReact, messageId }) {
   )
 }
 
-function MessageBubble({ msg, isOut, onReply, onDelete, onReact, onToggleStar, myId, conversationId, onOpenLightbox, highlight, otherUserLastReadAt, tickColor, readReceiptsEnabled }) {
+function MessageBubble({ msg, isOut, onReply, onForward, onDelete, onReact, onToggleStar, myId, conversationId, onOpenLightbox, highlight, otherUserLastReadAt, tickColor, readReceiptsEnabled }) {
   const [showActions, setShowActions] = useState(false)
   const [showEmojiQuick, setShowEmojiQuick] = useState(false)
   const isDeleted = !!msg.deleted_at
@@ -229,7 +333,9 @@ function MessageBubble({ msg, isOut, onReply, onDelete, onReact, onToggleStar, m
             <button className="action-btn" onClick={() => onToggleStar(msg)} title={isStarred ? 'Unstar' : 'Star'}>
               <Star size={13} fill={isStarred ? 'var(--warning)' : 'none'} color={isStarred ? 'var(--warning)' : undefined} />
             </button>
-            <button className="action-btn" title="Forward"><Forward size={13} /></button>
+            {!isMedia && (
+              <button className="action-btn" onClick={() => onForward?.(msg)} title="Forward"><Forward size={13} /></button>
+            )}
             {isOut && (
               <button className="action-btn" style={{ color: 'var(--danger)' }} onClick={() => onDelete(msg.id)} title="Delete">
                 <Trash2 size={13} />
@@ -290,7 +396,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
   const {
     activeConversation, messages, typingUsers, sendMessage, sendMediaMessage,
     deleteMessage, reactToMessage, toggleStarMessage, sendTypingIndicator, onlineUsers, uploadProgress,
-    otherUserLastReadAt, blockedByMeIds, blockedMeIds, reinitializeConversationKey,
+    otherUserLastReadAt, blockedByMeIds, blockedMeIds, reinitializeConversationKey, reinitializeAllConversationKeys,
   } = useChat()
   const { startCall } = useCall()
   // read receipt settings — stored in localStorage and updated when settings change
@@ -302,6 +408,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
   const [showAttachMenu, setShowAttachMenu] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [lightboxSrc, setLightboxSrc] = useState(null)
+  const [forwardMsg, setForwardMsg] = useState(null)
   const [fileError, setFileError] = useState('')
   const [localShowSearch, setLocalShowSearch] = useState(false)
   const showSearch = searchOpen !== undefined ? searchOpen : localShowSearch
@@ -319,7 +426,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
 
   const messagesEndRef = useRef()
   const textareaRef = useRef()
-  const typingTimeoutRef = useRef()
+  const lastTypingSentRef = useRef(0)
   const imageInputRef = useRef()
   const videoInputRef = useRef()
   const docInputRef = useRef()
@@ -376,18 +483,27 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
 
   function handleTyping(e) {
     setText(e.target.value)
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
-    sendTypingIndicator(conv.id, profile?.display_name)
+    const now = Date.now()
+    if (now - lastTypingSentRef.current > 1200) {
+      lastTypingSentRef.current = now
+      sendTypingIndicator(conv.id, profile?.display_name)
+    }
   }
 
   async function handleSend() {
     if (!text.trim()) return
     const content = text.trim()
+    const prevReply = replyTo
     setText('')
     setReplyTo(null)
     setShowEmoji(false)
-    const { error } = await sendMessage({ conversationId: conv.id, content, type: 'text', replyToId: replyTo?.id })
-    if (error) setFileError(error.message)
+    setFileError('')
+    const { error } = await sendMessage({ conversationId: conv.id, content, type: 'text', replyToId: prevReply?.id })
+    if (error) {
+      setText(content)
+      setReplyTo(prevReply)
+      setFileError(error.message)
+    }
   }
 
   function handleKeyDown(e) {
@@ -463,7 +579,11 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
     const blob = new Blob(recordedChunksRef.current, { type: 'audio/webm' })
     if (shouldSend && blob.size > 0) {
       const file = new File([blob], `voice-${Date.now()}.webm`, { type: 'audio/webm' })
-      await sendMediaMessage({ conversationId: conv.id, file })
+      const res = await sendMediaMessage({ conversationId: conv.id, file })
+      if (res?.error) {
+        setFileError(res.error.message || 'Could not send voice note')
+        setTimeout(() => setFileError(''), 4000)
+      }
     }
   }
 
@@ -487,22 +607,22 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
 
   const typingNames = Object.values(typingUsers)
   const convName = conv?.is_group ? conv?.name : otherUser?.display_name || 'Unknown'
-  const convAvatar = conv?.is_group ? conv?.group_avatar_url : otherUser?.avatar_url
+  const hideOtherPhoto = !conv?.is_group && otherUser?.privacy_profile_photo === 'nobody'
+  const hideOtherLastSeen = !conv?.is_group && otherUser?.privacy_last_seen === 'nobody'
+  const convAvatar = conv?.is_group ? conv?.group_avatar_url : (hideOtherPhoto ? null : otherUser?.avatar_url)
 
   // ---- in-chat search ----
   const searchMatches = searchTerm.trim()
     ? messages.filter(m => !m.deleted_at && m.content?.toLowerCase().includes(searchTerm.toLowerCase()))
     : []
+  const activeSearchMatchId = searchMatches[searchMatchIdx]?.id || null
 
   useEffect(() => { setSearchMatchIdx(0) }, [searchTerm])
 
   useEffect(() => {
-    if (!showSearch || searchMatches.length === 0) return
-    const target = searchMatches[searchMatchIdx]
-    if (target) {
-      document.getElementById(`msg-${target.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    }
-  }, [searchMatchIdx, showSearch, searchMatches.length])
+    if (!showSearch || !activeSearchMatchId) return
+    document.getElementById(`msg-${activeSearchMatchId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [activeSearchMatchId, showSearch])
 
   function goToNextMatch() {
     if (searchMatches.length === 0) return
@@ -556,7 +676,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
                 ? `${typingNames[0]} is typing...`
                 : conv.is_group
                 ? `${conv.members_count || ''} members`
-                : isOnline ? 'Online' : otherUser?.last_seen
+                : isOnline ? 'Online' : (!hideOtherLastSeen && otherUser?.last_seen)
                 ? (() => {
                     try {
                       const d = new Date(otherUser.last_seen)
@@ -603,12 +723,14 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
       <div className="messages-area">
         <EncryptionBanner />
         {(encryptionStatus === 'missing-local-key' ||
-          messages.some(m => m._decryptFailed) ||
           fileError.toLowerCase().includes('encryption key')) && (
           <EncryptionKeyMissingBanner
             userId={user?.id}
+            isDeviceKeyMissing={encryptionStatus === 'missing-local-key'}
             onReset={resetEncryptionKeys}
             onReinitConv={() => reinitializeConversationKey(conv.id)}
+            onReinitAll={reinitializeAllConversationKeys}
+            onCleared={() => setFileError('')}
           />
         )}
         {grouped.map((item, i) => {
@@ -624,11 +746,21 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
               myId={user?.id}
               conversationId={conv.id}
               onReply={setReplyTo}
-              onDelete={deleteMessage}
-              onReact={reactToMessage}
-              onToggleStar={toggleStarMessage}
+              onForward={setForwardMsg}
+              onDelete={async (id) => {
+                const res = await deleteMessage(id)
+                if (res?.error) { setFileError('Could not delete message'); setTimeout(() => setFileError(''), 4000) }
+              }}
+              onReact={async (id, emoji) => {
+                const res = await reactToMessage(id, emoji)
+                if (res?.error) { setFileError('Could not update reaction'); setTimeout(() => setFileError(''), 4000) }
+              }}
+              onToggleStar={async (m) => {
+                const res = await toggleStarMessage(m)
+                if (res?.error) { setFileError('Could not update star'); setTimeout(() => setFileError(''), 4000) }
+              }}
               onOpenLightbox={setLightboxSrc}
-              highlight={searchMatches[searchMatchIdx]?.id === msg.id}
+              highlight={activeSearchMatchId === msg.id}
               otherUserLastReadAt={otherUserLastReadAt}
               tickColor={tickColor}
               readReceiptsEnabled={readReceiptsEnabled}
@@ -775,6 +907,9 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
       </div>
 
       <Lightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
+      {forwardMsg && (
+        <ForwardMessageModal message={forwardMsg} onClose={() => setForwardMsg(null)} />
+      )}
     </div>
   )
 }

@@ -98,11 +98,24 @@ export default function LoginPage() {
   const [initialQrUrl, setInitialQrUrl] = useState(() => initialQrParam ? window.location.href : null)
   const otpRefs = useRef([])
 
+  const resendIntervalRef = useRef(null)
+
+  useEffect(() => {
+    return () => {
+      if (resendIntervalRef.current) clearInterval(resendIntervalRef.current)
+    }
+  }, [])
+
   function startResendTimer() {
+    if (resendIntervalRef.current) clearInterval(resendIntervalRef.current)
     setResendTimer(60)
-    const interval = setInterval(() => {
+    resendIntervalRef.current = setInterval(() => {
       setResendTimer(prev => {
-        if (prev <= 1) { clearInterval(interval); return 0 }
+        if (prev <= 1) {
+          clearInterval(resendIntervalRef.current)
+          resendIntervalRef.current = null
+          return 0
+        }
         return prev - 1
       })
     }, 1000)
@@ -146,16 +159,18 @@ export default function LoginPage() {
   // ── SIGNUP OTP ─────────────────────────────────────
   async function verifySignupOtp(code) {
     setLoading(true); setError('')
-    const { error } = await supabase.auth.verifyOtp({ email, token: code, type: 'signup' })
+    const { error } = await supabase.auth.verifyOtp({ email: email.trim(), token: code, type: 'signup' })
     setLoading(false)
     if (error) { setError('Invalid or expired code. Try again.'); resetOtp() }
     else navigate('/')
   }
 
   async function handleResendSignup() {
-    setLoading(true)
-    await supabase.auth.resend({ type: 'signup', email })
-    setLoading(false); startResendTimer()
+    setLoading(true); setError('')
+    const { error } = await supabase.auth.resend({ type: 'signup', email: email.trim() })
+    setLoading(false)
+    if (error) { setError(error.message || 'Could not resend verification code.'); return }
+    startResendTimer()
   }
 
   // ── FORGOT - Send OTP ──────────────────────────────
@@ -174,16 +189,18 @@ export default function LoginPage() {
   async function verifyForgotOtp(code) {
     if (!code || code.length < 6) return
     setLoading(true); setError('')
-    const { error } = await supabase.auth.verifyOtp({ email, token: code, type: 'email' })
+    const { error } = await supabase.auth.verifyOtp({ email: email.trim(), token: code, type: 'email' })
     setLoading(false)
     if (error) { setError('Invalid or expired code. Try again.'); resetOtp() }
     else setStep('new-password')
   }
 
   async function handleResendForgot() {
-    setLoading(true)
-    await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false } })
-    setLoading(false); startResendTimer()
+    setLoading(true); setError('')
+    const { error } = await supabase.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: false } })
+    setLoading(false)
+    if (error) { setError(error.message || 'Could not resend code.'); return }
+    startResendTimer()
   }
 
   // ── SET NEW PASSWORD ───────────────────────────────

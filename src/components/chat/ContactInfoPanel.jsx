@@ -3,28 +3,34 @@ import { X, Phone, Video, Search, Star, Bell, BellOff, Shield, Clock, Trash2, Ba
 import Avatar from '../ui/Avatar'
 import EditContactPanel from './EditContactPanel'   // path apne folder ke mutaabik adjust karo
 import { supabase } from '../../lib/supabase'
-import { shareKeyWithNewMember } from '../../lib/encryption'
+import { shareKeyWithNewMember, getConversationKey } from '../../lib/encryption'
+import { fingerprint, decryptText } from '../../lib/crypto'
 import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
 import { useCall } from '../../context/CallContext'
 import { format } from 'date-fns'
 
 export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, onOpenStarred }) {
-  const { user } = useAuth()
-  const { fetchConversations, setActiveConversation, fetchMessages, refreshBlockedUsers } = useChat()
+  const { user, profile } = useAuth()
+  const {
+    fetchConversations, fetchMessages, refreshBlockedUsers,
+    mutedConvIds, toggleMuteConversation, disappearingMap, setConversationDisappearing,
+  } = useChat()
   const { startCall } = useCall()
 
   const [mediaFiles, setMediaFiles] = useState([])
+  const [showMediaGallery, setShowMediaGallery] = useState(false)
   const [showEditContact, setShowEditContact] = useState(false)
-  const [nickname, setNickname] = useState(null)  
+  const [nickname, setNickname] = useState(null)
   const [loadingMedia, setLoadingMedia] = useState(false)
-  const [muted, setMuted] = useState(false)
-  const [disappearing, setDisappearing] = useState('off')
   const [showDisappearingMenu, setShowDisappearingMenu] = useState(false)
+  const [showEncryptionVerify, setShowEncryptionVerify] = useState(false)
   const [isBlocked, setIsBlocked] = useState(false)
   const [showClearConfirm, setShowClearConfirm] = useState(false)
   const [showBlockConfirm, setShowBlockConfirm] = useState(false)
   const [showReportConfirm, setShowReportConfirm] = useState(false)
+  const [actionNotice, setActionNotice] = useState('')
+  const [actionError, setActionError] = useState('')
   const [starredCount, setStarredCount] = useState(0)
   // Add member to group
   const [showAddMember, setShowAddMember] = useState(false)
@@ -33,11 +39,16 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
   const [memberLoading, setMemberLoading] = useState(false)
   const [addingMember, setAddingMember] = useState(false)
   const [addMemberSuccess, setAddMemberSuccess] = useState('')
+  const [addMemberError, setAddMemberError] = useState('')
 
   const otherUser = conversation?.other_user
   const isGroup = conversation?.is_group
   const name = isGroup ? conversation?.name : otherUser?.display_name || 'Unknown'
-  const avatarUrl = isGroup ? conversation?.group_avatar_url : otherUser?.avatar_url
+  const hideOtherPhoto = !isGroup && otherUser?.privacy_profile_photo === 'nobody'
+  const hideOtherLastSeen = !isGroup && otherUser?.privacy_last_seen === 'nobody'
+  const avatarUrl = isGroup ? conversation?.group_avatar_url : (hideOtherPhoto ? null : otherUser?.avatar_url)
+  const muted = !!(conversation?.id && mutedConvIds?.has(conversation.id))
+  const disappearing = (conversation?.id && disappearingMap?.[conversation.id]) || 'off'
 
   useEffect(() => {
     if (!conversation?.id) return
@@ -69,13 +80,31 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
     setLoadingMedia(true)
     const { data } = await supabase
       .from('messages')
-      .select('id, message_type, storage_path, created_at, content, mime_type')
+      .select('id, message_type, storage_path, created_at, content, nonce, mime_type, thumbnail_ciphertext, thumbnail_nonce')
       .eq('conversation_id', conversation.id)
       .in('message_type', ['image', 'video', 'document'])
       .is('deleted_at', null)
       .order('created_at', { ascending: false })
-      .limit(8)
-    setMediaFiles(data || [])
+      .limit(20)
+    const rows = data || []
+    let key = null
+    try { key = await getConversationKey({ conversationId: conversation.id, myUserId: user.id }) } catch {}
+    const decrypted = rows.map(m => {
+      let thumb = null
+      let label = m.content || m.message_type
+      if (key) {
+        if (m.thumbnail_ciphertext && m.thumbnail_nonce) {
+          thumb = decryptText(m.thumbnail_ciphertext, m.thumbnail_nonce, key)
+        }
+        if (m.content && m.nonce) {
+          label = decryptText(m.content, m.nonce, key) || m.message_type
+        }
+      } else if (m.nonce) {
+        label = m.message_type
+      }
+      return { ...m, _thumb: thumb, _label: label }
+    })
+    setMediaFiles(decrypted)
     setLoadingMedia(false)
   }
 
@@ -102,46 +131,71 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
 
   // ── Clear Chat ──────────────────────────────────────
   async function handleClearChat() {
-    await supabase
+    setActionError('')
+    const { error } = await supabase
       .from('conversation_members')
       .update({ cleared_at: new Date().toISOString() })
       .eq('conversation_id', conversation.id)
       .eq('user_id', user.id)
+    if (error) {
+      setActionError(error.message || 'Could not clear chat history.')
+      setShowClearConfirm(false)
+      return
+    }
     fetchMessages(conversation.id)
     fetchConversations()
     setShowClearConfirm(false)
+    setActionNotice('Chat cleared on your device.')
+    setTimeout(() => setActionNotice(''), 3000)
   }
 
   // ── Block / Unblock ─────────────────────────────────
   async function handleToggleBlock() {
+    setActionError('')
     if (isBlocked) {
-      await supabase
+      const { error } = await supabase
         .from('blocked_users')
         .delete()
         .eq('blocker_id', user.id)
         .eq('blocked_id', otherUser.id)
+      if (error) { setActionError('Could not unblock contact.'); setShowBlockConfirm(false); return }
       setIsBlocked(false)
+      setActionNotice(`${name} unblocked.`)
     } else {
-      await supabase
+      const { error } = await supabase
         .from('blocked_users')
         .insert({ blocker_id: user.id, blocked_id: otherUser.id })
+      if (error) { setActionError('Could not block contact.'); setShowBlockConfirm(false); return }
       setIsBlocked(true)
+      setActionNotice(`${name} blocked.`)
     }
+    setTimeout(() => setActionNotice(''), 3000)
     setShowBlockConfirm(false)
     refreshBlockedUsers?.()
   }
 
   // ── Report ──────────────────────────────────────────
   async function handleReport() {
-    // Insert report record (simple)
-    await supabase.from('blocked_users').upsert({
+    setActionError('')
+    const { error } = await supabase.from('blocked_users').upsert({
       blocker_id: user.id,
       blocked_id: otherUser.id,
     })
+    if (error) {
+      setActionError('Could not submit report.')
+      setShowReportConfirm(false)
+      return
+    }
+    try {
+      const reports = JSON.parse(localStorage.getItem(`wavechat_reports_${user.id}`) || '[]')
+      reports.push({ reportedId: otherUser.id, name, createdAt: new Date().toISOString() })
+      localStorage.setItem(`wavechat_reports_${user.id}`, JSON.stringify(reports))
+    } catch {}
     setIsBlocked(true)
     setShowReportConfirm(false)
     refreshBlockedUsers?.()
-    alert(`${name} has been reported.`)
+    setActionNotice(`${name} has been reported and blocked.`)
+    setTimeout(() => setActionNotice(''), 4000)
   }
 
   const imageCount = mediaFiles.filter(m => m.message_type === 'image' || m.message_type === 'video').length
@@ -173,6 +227,8 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
   async function addMemberToGroup(targetUser) {
     if (addingMember) return
     setAddingMember(true)
+    setAddMemberError('')
+    setAddMemberSuccess('')
     try {
       const { error: insertErr } = await supabase.from('conversation_members').insert({
         conversation_id: conversation.id,
@@ -181,6 +237,7 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
       if (insertErr) throw insertErr
 
       // Share the existing group symmetric key with the new member
+      let keyShared = true
       try {
         await shareKeyWithNewMember({
           conversationId: conversation.id,
@@ -188,15 +245,20 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
           myUserId: user.id,
         })
       } catch (keyErr) {
-        console.warn('Added member but could not share encryption key:', keyErr)
+        keyShared = false
+        setAddMemberError(
+          `${targetUser.display_name} was added, but encryption key could not be shared (${keyErr.message || 'encryption not ready'}). They will need a key sync before reading messages.`
+        )
       }
 
-      setAddMemberSuccess(`${targetUser.display_name} added!`)
+      if (keyShared) {
+        setAddMemberSuccess(`${targetUser.display_name} added!`)
+        setTimeout(() => setAddMemberSuccess(''), 3000)
+      }
       setMemberResults(prev => prev.filter(u => u.id !== targetUser.id))
-      setTimeout(() => setAddMemberSuccess(''), 3000)
       fetchConversations()
     } catch (e) {
-      console.error('Add member error:', e)
+      setAddMemberError(e.message || 'Could not add member.')
     } finally {
       setAddingMember(false)
     }
@@ -247,6 +309,16 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
       </div>
 
       <div className="contact-info-body">
+        {actionNotice && (
+          <div style={{ margin: '10px 14px 0', padding: '8px 12px', borderRadius: 8, background: 'rgba(34,212,143,0.12)', color: 'var(--online)', fontSize: 12 }}>
+            {actionNotice}
+          </div>
+        )}
+        {actionError && (
+          <div style={{ margin: '10px 14px 0', padding: '8px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.12)', color: 'var(--danger)', fontSize: 12 }}>
+            {actionError}
+          </div>
+        )}
         {/* Profile */}
         <div className="contact-info-profile">
           <Avatar src={avatarUrl} name={name} size={20} />
@@ -291,11 +363,14 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
                 {otherUser?.status_text || 'Hey there! I am using WaveChat 👋'}
               </div>
             </div>
-            {otherUser?.last_seen && (
+            {!hideOtherLastSeen && otherUser?.last_seen && (
               <div className="contact-info-field">
                 <div className="contact-info-field-label">Last seen</div>
                 <div className="contact-info-field-value">
-                  {format(new Date(otherUser.last_seen), 'dd MMM yyyy, HH:mm')}
+                  {(() => {
+                    const d = new Date(otherUser.last_seen)
+                    return isNaN(d.getTime()) ? 'Offline' : format(d, 'dd MMM yyyy, HH:mm')
+                  })()}
                 </div>
               </div>
             )}
@@ -338,6 +413,11 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
                     <Users size={13} /> {addMemberSuccess}
                   </div>
                 )}
+                {addMemberError && (
+                  <div style={{ fontSize: 12, color: 'var(--danger)', padding: '6px 8px', borderRadius: 8, background: 'rgba(239,68,68,0.1)', marginBottom: 6 }}>
+                    {addMemberError}
+                  </div>
+                )}
                 {memberLoading && <div className="spinner" style={{ margin: '8px auto', width: 20, height: 20 }} />}
                 {memberResults.map(u => (
                   <div
@@ -374,7 +454,7 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
 
         {/* Media, Links and Docs */}
         <div className="contact-info-section">
-          <div className="contact-info-row" style={{ cursor: 'pointer' }}>
+          <div className="contact-info-row" style={{ cursor: 'pointer' }} onClick={() => setShowMediaGallery(p => !p)}>
             <div className="contact-info-row-left">
               <div className="contact-info-row-icon" style={{ color: 'var(--accent)' }}>
                 <ImageIcon size={18} />
@@ -383,20 +463,33 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-muted)', fontSize: 13 }}>
               {imageCount + docCount}
-              <ChevronRight size={16} />
+              <ChevronRight size={16} style={{ transform: showMediaGallery ? 'rotate(90deg)' : 'none', transition: 'transform 0.2s' }} />
             </div>
           </div>
 
           {mediaFiles.length > 0 && (
             <div className="media-grid-preview">
-              {mediaFiles.slice(0, 4).map(m => (
-                <div key={m.id} className="media-grid-item">
-                  {m.message_type === 'document'
+              {mediaFiles.slice(0, showMediaGallery ? 20 : 4).map(m => (
+                <div key={m.id} className="media-grid-item" title={m._label}>
+                  {m._thumb ? (
+                    <img src={m._thumb} alt={m._label} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 6 }} />
+                  ) : m.message_type === 'document'
                     ? <div className="media-grid-doc"><FileText size={20} color="var(--text-muted)" /></div>
                     : m.message_type === 'video'
                       ? <div className="media-grid-video"><Film size={20} color="white" /></div>
                       : <div className="media-grid-img"><ImageIcon size={20} color="var(--text-muted)" /></div>
                   }
+                </div>
+              ))}
+            </div>
+          )}
+
+          {showMediaGallery && mediaFiles.length > 0 && (
+            <div style={{ padding: '4px 16px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {mediaFiles.map(m => (
+                <div key={`list-${m.id}`} style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <span className="truncate">{m._label}</span>
+                  <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>{m.message_type}</span>
                 </div>
               ))}
             </div>
@@ -446,7 +539,12 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
                 {['off', '24 hours', '7 days', '90 days'].map(opt => (
                   <div key={opt}
                     className={`dropdown-item ${disappearing === opt ? 'active' : ''}`}
-                    onClick={e => { e.stopPropagation(); setDisappearing(opt); setShowDisappearingMenu(false) }}>
+                    onClick={e => {
+                      e.stopPropagation()
+                      setConversationDisappearing(conversation.id, opt)
+                      setShowDisappearingMenu(false)
+                      fetchMessages(conversation.id)
+                    }}>
                     {disappearing === opt && <Check size={13} />}
                     {opt === 'off' ? 'Off' : opt}
                   </div>
@@ -455,20 +553,8 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
             )}
           </div>
 
-          {/* Advanced Chat Privacy */}
-          <div className="contact-info-row">
-            <div className="contact-info-row-left">
-              <div className="contact-info-row-icon"><Shield size={18} /></div>
-              <div>
-                <div>Advanced chat privacy</div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>Off</div>
-              </div>
-            </div>
-            <ChevronRight size={16} color="var(--text-muted)" />
-          </div>
-
           {/* Encryption */}
-          <div className="contact-info-row">
+          <div className="contact-info-row" style={{ cursor: 'pointer' }} onClick={() => setShowEncryptionVerify(p => !p)}>
             <div className="contact-info-row-left">
               <div className="contact-info-row-icon" style={{ color: 'var(--online)' }}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -483,14 +569,33 @@ export default function ContactInfoPanel({ conversation, onClose, onOpenSearch, 
                 </div>
               </div>
             </div>
-            <ChevronRight size={16} color="var(--text-muted)" />
+            <ChevronRight size={16} color="var(--text-muted)" style={{ transform: showEncryptionVerify ? 'rotate(90deg)' : 'none', transition: 'transform 0.2s' }} />
           </div>
+
+          {showEncryptionVerify && (
+            <div style={{ padding: '10px 18px 14px', fontSize: 12, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div>
+                <div style={{ color: 'var(--text-muted)', marginBottom: 2 }}>Your Security Code</div>
+                <div style={{ fontFamily: 'monospace', color: 'var(--text-primary)' }}>
+                  {profile?.public_key ? fingerprint(profile.public_key) : 'Not set up yet'}
+                </div>
+              </div>
+              {!isGroup && (
+                <div>
+                  <div style={{ color: 'var(--text-muted)', marginBottom: 2 }}>{name}&apos;s Security Code</div>
+                  <div style={{ fontFamily: 'monospace', color: 'var(--text-primary)' }}>
+                    {otherUser?.public_key ? fingerprint(otherUser.public_key) : 'Not set up yet'}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Notification */}
         <div className="contact-info-section">
           <div className="contact-info-row" style={{ cursor: 'pointer' }}
-            onClick={() => setMuted(p => !p)}>
+            onClick={() => toggleMuteConversation(conversation.id)}>
             <div className="contact-info-row-left">
               <div className="contact-info-row-icon">
                 {muted ? <BellOff size={18} /> : <Bell size={18} />}

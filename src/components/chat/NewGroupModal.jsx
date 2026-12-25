@@ -59,13 +59,14 @@ export default function NewGroupModal({ onClose }) {
       if (convErr) throw convErr
 
       const memberIds = [user.id, ...selected.map(u => u.id)]
-      await supabase.from('conversation_members').insert(
+      const { error: memErr } = await supabase.from('conversation_members').insert(
         memberIds.map(uid => ({
           conversation_id: conv.id,
           user_id: uid,
           role: uid === user.id ? 'admin' : 'member',
         }))
       )
+      if (memErr) throw memErr
 
       await createAndDistributeConversationKey({
         conversationId: conv.id,

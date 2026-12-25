@@ -76,7 +76,7 @@ export function CallProvider({ children }) {
     if (meta.callerId !== user?.id) return
 
     try {
-      await supabase.from('calls').insert({
+      const { error } = await supabase.from('calls').insert({
         conversation_id: meta.convId,
         caller_id: meta.callerId,
         receiver_id: meta.receiverId,
@@ -84,6 +84,7 @@ export function CallProvider({ children }) {
         status,
         duration_seconds: duration,
       })
+      if (error) console.warn('Could not save call record:', error)
     } catch (e) {
       console.warn('Could not save call record:', e)
     }
@@ -148,7 +149,8 @@ export function CallProvider({ children }) {
     addTracksToConnection(pc, stream)
 
     pc.ontrack = (e) => {
-      setRemoteStream(e.streams[0])
+      const stream = e.streams?.[0]
+      if (stream) setRemoteStream(stream)
     }
 
     pc.onicecandidate = (e) => {

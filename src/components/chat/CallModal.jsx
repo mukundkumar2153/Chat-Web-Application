@@ -19,21 +19,30 @@ export default function CallModal() {
 
   const localVideoRef = useRef()
   const remoteVideoRef = useRef()
+  const remoteAudioRef = useRef()
+
+  const isVideo = callType === 'video'
 
   useEffect(() => {
     if (localVideoRef.current && localStream) localVideoRef.current.srcObject = localStream
-  }, [localStream])
+  }, [localStream, isVideo])
 
   useEffect(() => {
-    if (remoteVideoRef.current && remoteStream) remoteVideoRef.current.srcObject = remoteStream
-  }, [remoteStream])
+    if (isVideo && remoteVideoRef.current && remoteStream) {
+      remoteVideoRef.current.srcObject = remoteStream
+    }
+    if (!isVideo && remoteAudioRef.current && remoteStream) {
+      remoteAudioRef.current.srcObject = remoteStream
+      remoteAudioRef.current.play?.().catch(() => {})
+    }
+  }, [remoteStream, isVideo])
 
   // ⚠️ CRITICAL: agar call nahi hai toh KUCH BHI render mat karo
   if (!callStatus || !remoteUser) return null
 
-  const isVideo = callType === 'video'
   const isIncoming = callStatus === 'incoming'
   const isConnected = callStatus === 'connected'
+  const isConnecting = callStatus === 'connecting'
   const isOutgoing = callStatus === 'outgoing'
 
   return (
@@ -47,6 +56,11 @@ export default function CallModal() {
       background: 'rgba(10, 10, 20, 0.92)',
       backdropFilter: 'blur(12px)',
     }}>
+      {/* Remote audio output for voice-only calls */}
+      {!isVideo && remoteStream && (
+        <audio ref={remoteAudioRef} autoPlay playsInline style={{ display: 'none' }} />
+      )}
+
       {/* Remote video bg */}
       {isVideo && remoteStream && (
         <video
@@ -84,9 +98,10 @@ export default function CallModal() {
           <div style={{ fontSize: 15, color: 'rgba(255,255,255,0.7)' }}>
             {isIncoming && '📲 Incoming call...'}
             {isOutgoing && '📡 Calling...'}
+            {isConnecting && 'Connecting...'}
             {isConnected && formatDuration(callDuration)}
             {callStatus === 'ended' && 'Call ended'}
-            {callError && <span style={{ color: '#FF5470' }}>{callError}</span>}
+            {callError && <span style={{ color: '#FF5470', display: 'block', marginTop: 4 }}>{callError}</span>}
           </div>
         </div>
 

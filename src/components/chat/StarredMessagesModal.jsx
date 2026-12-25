@@ -15,10 +15,11 @@ export default function StarredMessagesModal({ onClose }) {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    fetchStarred()
-  }, [])
+    if (user?.id) fetchStarred()
+  }, [user?.id])
 
   async function fetchStarred() {
+    if (!user?.id) return
     setLoading(true)
     const { data } = await supabase
       .from('messages')
@@ -120,7 +121,10 @@ export default function StarredMessagesModal({ onClose }) {
                   </div>
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
-                  {format(new Date(msg.created_at), 'dd MMM, HH:mm')}
+                  {(() => {
+                    const d = new Date(msg.created_at)
+                    return isNaN(d.getTime()) ? '' : format(d, 'dd MMM, HH:mm')
+                  })()}
                 </div>
               </div>
               <div style={{

@@ -67,10 +67,17 @@ export async function compressImage(file) {
 
 function loadImage(file) {
   return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file)
     const img = new Image()
-    img.onload = () => resolve(img)
-    img.onerror = reject
-    img.src = URL.createObjectURL(file)
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl)
+      resolve(img)
+    }
+    img.onerror = (err) => {
+      URL.revokeObjectURL(objectUrl)
+      reject(err)
+    }
+    img.src = objectUrl
   })
 }
 
@@ -97,9 +104,10 @@ export async function generateThumbnail(file, type) {
 
 function videoThumbnail(file) {
   return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file)
     const video = document.createElement('video')
     video.preload = 'metadata'
-    video.src = URL.createObjectURL(file)
+    video.src = objectUrl
     video.muted = true
     video.onloadeddata = () => {
       video.currentTime = Math.min(0.5, (video.duration || 1) / 4)
@@ -110,10 +118,13 @@ function videoThumbnail(file) {
       canvas.width = video.videoWidth * scale
       canvas.height = video.videoHeight * scale
       canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height)
+      URL.revokeObjectURL(objectUrl)
       resolve(canvas.toDataURL('image/jpeg', 0.6))
-      URL.revokeObjectURL(video.src)
     }
-    video.onerror = () => resolve(null)
+    video.onerror = () => {
+      URL.revokeObjectURL(objectUrl)
+      resolve(null)
+    }
   })
 }
 

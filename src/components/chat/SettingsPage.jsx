@@ -8,15 +8,28 @@ import {
 import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
 import { supabase } from '../../lib/supabase'
-import { fingerprint } from '../../lib/crypto'
+import { fingerprint, clearPrivateKey } from '../../lib/crypto'
 import { isAppLockEnabled } from '../../lib/appLock'
 import Avatar from '../ui/Avatar'
 import PassphraseSetupModal from './PassphraseSetupModal'
 import QRLinkModal from './QRLinkModal'
+import AppLockSetupModal from './AppLockSetupModal'
+import ConfirmDialog from './ConfirmDialog'
 import { FaqView, ContactUsView, PrivacyPolicyView } from './HelpViews'
 import { fetchKeyBackupFromSupabase } from '../../lib/keyBackup'
 import { fetchLinkedDevices, revokeLinkedDevice } from '../../lib/qrLinking'
-import { authenticateGoogleDrive, getGoogleAccessToken, uploadChatBackupToDrive, downloadChatBackupFromDrive, getStoredGoogleClientId, saveGoogleClientId, findDriveBackupFile } from '../../lib/googleDrive'
+import {
+  signInWithGoogleDrive,
+  getGoogleAccessToken,
+  signOutGoogleDrive,
+  initGoogleAuth,
+  getGoogleUser,
+  uploadChatBackupToDrive,
+  downloadChatBackupFromDrive,
+  findDriveBackupFile,
+  deleteDriveBackupFile,
+} from '../../lib/googleDrive'
+import GoogleSignInButton from '../ui/GoogleSignInButton'
 
 function Toggle({ on, onToggle }) {
   return (
@@ -43,7 +56,7 @@ function SettingRow({ icon, label, sub, right, onClick, danger }) {
 
 export default function SettingsPage({ onBack }) {
   const { user, profile, updateProfile, signOut, encryptionStatus, resetEncryptionKeys } = useAuth()
-  const { messages, conversations } = useChat()
+  const { messages, conversations, reinitializeAllConversationKeys } = useChat()
   const [section, setSection] = useState(null)
   const [helpSubPage, setHelpSubPage] = useState(null) // null | 'faq' | 'contact' | 'privacy'
   const [resetting, setResetting] = useState(false)
@@ -56,27 +69,78 @@ export default function SettingsPage({ onBack }) {
 
   const [showPassphraseModal, setShowPassphraseModal] = useState(false)
   const [showQRLinkModal, setShowQRLinkModal] = useState(false)
+  const [showAppLockModal, setShowAppLockModal] = useState(false)
+  const [appLockOn, setAppLockOn] = useState(() => isAppLockEnabled())
+  const [showBlockedUsers, setShowBlockedUsers] = useState(false)
+  const [blockedUsersList, setBlockedUsersList] = useState([])
+  const [loadingBlocked, setLoadingBlocked] = useState(false)
+  const [unlinkDeviceId, setUnlinkDeviceId] = useState(null)
+  const [showDeleteAccountConfirm, setShowDeleteAccountConfirm] = useState(false)
+  const [deletingAccount, setDeletingAccount] = useState(false)
+  const [accountNotice, setAccountNotice] = useState('')
+  const [avatarError, setAvatarError] = useState('')
   const [hasKeyBackup, setHasKeyBackup] = useState(false)
   const [linkedDevices, setLinkedDevices] = useState([])
   const [loadingDevices, setLoadingDevices] = useState(false)
 
-  // Google Drive state
-  const [gdriveClientId, setGdriveClientId] = useState(() => getStoredGoogleClientId())
+  // Google Drive Chat Backup state (token kept strictly in memory via googleAuth.js)
   const [gdriveToken, setGdriveToken] = useState(() => getGoogleAccessToken())
+  const [gdriveUser, setGdriveUser] = useState(() => getGoogleUser())
   const [gdriveStatus, setGdriveStatus] = useState('')
+  const [gdriveError, setGdriveError] = useState('')
   const [gdriveLoading, setGdriveLoading] = useState(false)
-  const [passphrasePrompt, setPassphrasePrompt] = useState('')
+  const [gdriveChecking, setGdriveChecking] = useState(false)
   const [gdriveBackupMeta, setGdriveBackupMeta] = useState(null)
+  const [gdriveFreq, setGdriveFreq] = useState(() => localStorage.getItem('wavechat_gdrive_freq') || 'manual')
+  const [needsLegacyPassphrase, setNeedsLegacyPassphrase] = useState(false)
+  const [legacyPassphrase, setLegacyPassphrase] = useState('')
+  const [showOverwriteBackupConfirm, setShowOverwriteBackupConfirm] = useState(false)
+  const [showDeleteBackupConfirm, setShowDeleteBackupConfirm] = useState(false)
+
+  useEffect(() => {
+    const unsubscribe = initGoogleAuth(
+      (signedInUser, accessToken) => {
+        setGdriveUser(signedInUser)
+        setGdriveToken(accessToken)
+      },
+      () => {
+        setGdriveToken(null)
+        setGdriveUser(null)
+        setGdriveBackupMeta(null)
+      }
+    )
+    return unsubscribe
+  }, [])
 
   useEffect(() => {
     if (user?.id) {
       fetchKeyBackupFromSupabase(user.id).then(b => setHasKeyBackup(!!b)).catch(() => {})
       loadDevices()
     }
-    if (gdriveToken) {
-      findDriveBackupFile(gdriveToken).then(setGdriveBackupMeta).catch(() => {})
-    }
-  }, [user, gdriveToken])
+  }, [user])
+
+  useEffect(() => {
+    if (!gdriveToken) return
+    let active = true
+    setGdriveChecking(true)
+    setGdriveError('')
+    findDriveBackupFile()
+      .then(meta => {
+        if (active) setGdriveBackupMeta(meta)
+      })
+      .catch(err => {
+        if (!active) return
+        if (err?.code === 401) {
+          setGdriveToken(null)
+          setGdriveBackupMeta(null)
+        }
+        setGdriveError(err.message || 'Could not check Google Drive.')
+      })
+      .finally(() => {
+        if (active) setGdriveChecking(false)
+      })
+    return () => { active = false }
+  }, [gdriveToken])
 
   async function loadDevices() {
     if (!user?.id) return
@@ -88,69 +152,190 @@ export default function SettingsPage({ onBack }) {
     finally { setLoadingDevices(false) }
   }
 
-  async function handleUnlinkDevice(deviceId) {
-    if (!window.confirm('Unlink this device from your WaveChat account?')) return
-    await revokeLinkedDevice(user.id, deviceId)
-    loadDevices()
+  async function loadBlockedUsers() {
+    if (!user?.id) return
+    setLoadingBlocked(true)
+    const { data: rows } = await supabase
+      .from('blocked_users')
+      .select('id, blocked_id')
+      .eq('blocker_id', user.id)
+    const blockedIds = (rows || []).map(r => r.blocked_id).filter(Boolean)
+    if (blockedIds.length === 0) {
+      setBlockedUsersList([])
+      setLoadingBlocked(false)
+      return
+    }
+    const { data: profs } = await supabase
+      .from('profiles')
+      .select('id, display_name, avatar_url')
+      .in('id', blockedIds)
+    const map = Object.fromEntries((profs || []).map(p => [p.id, p]))
+    setBlockedUsersList(blockedIds.map(id => map[id] || { id, display_name: 'Unknown user' }))
+    setLoadingBlocked(false)
+  }
+
+  async function handleUnblockUser(blockedId) {
+    const { error } = await supabase
+      .from('blocked_users')
+      .delete()
+      .eq('blocker_id', user.id)
+      .eq('blocked_id', blockedId)
+    if (!error) {
+      setBlockedUsersList(prev => prev.filter(u => u.id !== blockedId))
+    }
+  }
+
+  async function confirmUnlinkDevice() {
+    if (!unlinkDeviceId) return
+    try {
+      await revokeLinkedDevice(user.id, unlinkDeviceId)
+      setUnlinkDeviceId(null)
+      loadDevices()
+      setAccountNotice('Device unlinked. For full revocation if a device was lost, reset your encryption key.')
+    } catch (e) {
+      setAccountNotice('Could not unlink device: ' + (e.message || 'error'))
+      setUnlinkDeviceId(null)
+    }
+  }
+
+  async function confirmDeleteAccount() {
+    if (!user?.id) return
+    setDeletingAccount(true)
+    try {
+      await supabase.from('conversation_members').delete().eq('user_id', user.id)
+      await supabase.from('linked_devices').delete().eq('user_id', user.id)
+      await supabase.from('encrypted_key_backups').delete().eq('user_id', user.id)
+      await supabase.from('blocked_users').delete().or(`blocker_id.eq.${user.id},blocked_id.eq.${user.id}`)
+      await supabase.from('profiles').delete().eq('id', user.id)
+      clearPrivateKey(user.id)
+      setShowDeleteAccountConfirm(false)
+      await signOut()
+    } catch (e) {
+      setAccountNotice('Could not delete account data: ' + (e.message || 'error'))
+      setShowDeleteAccountConfirm(false)
+    } finally {
+      setDeletingAccount(false)
+    }
   }
 
   async function handleGoogleDriveConnect() {
-    if (!gdriveClientId.trim()) {
-      alert('Please enter a valid Google OAuth Client ID first')
-      return
+    setGdriveError('')
+    setGdriveStatus('')
+    setGdriveLoading(true)
+    try {
+      const result = await signInWithGoogleDrive()
+      setGdriveUser(result.user)
+      setGdriveToken(result.accessToken)
+      setNeedsLegacyPassphrase(false)
+      setGdriveStatus('Google account connected! Ready to back up.')
+    } catch (err) {
+      setGdriveError(err?.code === 'auth/popup-closed-by-user'
+        ? 'Sign-in was cancelled. Please try again.'
+        : 'Could not connect Google Drive. Please allow pop-ups and try again.')
+    } finally {
+      setGdriveLoading(false)
     }
-    saveGoogleClientId(gdriveClientId.trim())
-    authenticateGoogleDrive({
-      clientId: gdriveClientId.trim(),
-      onSuccess: (authData) => {
-        setGdriveToken(authData.token)
-        setGdriveStatus('Connected to Google Drive!')
-      },
-      onError: (err) => {
-        setGdriveStatus('Google Drive error: ' + err.message)
-      }
-    })
   }
 
-  async function handleBackupToDrive() {
-    if (!passphrasePrompt.trim()) {
-      alert('Please enter your 12-word recovery passphrase to encrypt the backup before uploading')
+  async function handleGoogleDriveDisconnect() {
+    try {
+      await signOutGoogleDrive()
+    } catch {
+      // ignore sign-out error
+    }
+    setGdriveToken(null)
+    setGdriveUser(null)
+    setGdriveBackupMeta(null)
+    setNeedsLegacyPassphrase(false)
+    setLegacyPassphrase('')
+    setGdriveError('')
+    setGdriveStatus('Google account disconnected.')
+  }
+
+  function handleBackupButtonClick() {
+    if (!gdriveToken) {
+      handleGoogleDriveConnect()
       return
     }
+    if (gdriveBackupMeta) {
+      setShowOverwriteBackupConfirm(true)
+      return
+    }
+    executeBackupToDrive()
+  }
+
+  async function executeBackupToDrive() {
+    setShowOverwriteBackupConfirm(false)
     setGdriveLoading(true)
+    setGdriveError('')
     setGdriveStatus('Preparing backup...')
     try {
       const res = await uploadChatBackupToDrive({
         userId: user.id,
-        passphrase: passphrasePrompt.trim(),
+        existingFile: gdriveBackupMeta || null,
         onProgress: setGdriveStatus,
       })
       setGdriveBackupMeta(res)
+      setGdriveStatus(`Backup complete! ${res.messageCount} messages across ${res.conversationCount} chats saved to Google Drive.`)
     } catch (err) {
-      setGdriveStatus('Backup failed: ' + err.message)
+      if (err?.code === 401) {
+        setGdriveToken(null)
+        setGdriveBackupMeta(null)
+      }
+      setGdriveStatus('')
+      setGdriveError(err.message || 'Backup failed.')
     } finally {
       setGdriveLoading(false)
     }
   }
 
   async function handleRestoreFromDrive() {
-    if (!passphrasePrompt.trim()) {
-      alert('Please enter your 12-word recovery passphrase to decrypt the cloud backup')
-      return
-    }
     setGdriveLoading(true)
-    setGdriveStatus('Fetching backup from Google Drive...')
+    setGdriveError('')
+    setGdriveStatus('Restoring backup from Google Drive...')
     try {
       const data = await downloadChatBackupFromDrive({
         userId: user.id,
-        passphrase: passphrasePrompt.trim(),
+        passphrase: legacyPassphrase.trim() || undefined,
         onProgress: setGdriveStatus,
       })
+      setNeedsLegacyPassphrase(false)
+      setLegacyPassphrase('')
+      setGdriveStatus(`Restored ${data.messageCount} messages across ${data.conversationCount} chats!`)
       if (data.keyRestored) {
         window.location.reload()
       }
     } catch (err) {
-      setGdriveStatus('Restore failed: ' + err.message)
+      if (err?.code === 401) {
+        setGdriveToken(null)
+        setGdriveBackupMeta(null)
+      }
+      if (err?.needsPassphrase) {
+        setNeedsLegacyPassphrase(true)
+      }
+      setGdriveStatus('')
+      setGdriveError(err.message || 'Restore failed.')
+    } finally {
+      setGdriveLoading(false)
+    }
+  }
+
+  async function confirmDeleteDriveBackup() {
+    if (!gdriveBackupMeta?.id) return
+    setGdriveLoading(true)
+    setGdriveError('')
+    try {
+      await deleteDriveBackupFile(gdriveBackupMeta.id)
+      setGdriveBackupMeta(null)
+      setNeedsLegacyPassphrase(false)
+      setShowDeleteBackupConfirm(false)
+      setGdriveStatus('Google Drive backup deleted.')
+    } catch (err) {
+      if (err?.code === 401) {
+        setGdriveToken(null)
+      }
+      setShowDeleteBackupConfirm(false)
+      setGdriveError(err.message || 'Could not delete backup.')
     } finally {
       setGdriveLoading(false)
     }
@@ -186,14 +371,28 @@ export default function SettingsPage({ onBack }) {
 
   async function handleAvatarChange(e) {
     const file = e.target.files[0]
+    e.target.value = ''
     if (!file) return
-    const ext = file.name.split('.').pop()
-    const path = `avatars/${user.id}.${ext}`
-    const { error } = await supabase.storage.from('avatars').upload(path, file, { upsert: true })
-    if (!error) {
-      const { data: { publicUrl } } = supabase.storage.from('avatars').getPublicUrl(path)
-      await updateProfile({ avatar_url: publicUrl })
+    setAvatarError('')
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+    const ext = (file.name.split('.').pop() || '').toLowerCase()
+    const allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif']
+    if (!allowedTypes.includes(file.type) || !allowedExts.includes(ext)) {
+      setAvatarError('Please choose a JPG, PNG, WebP, or GIF image.')
+      return
     }
+    if (file.size > 5 * 1024 * 1024) {
+      setAvatarError('Profile photo must be smaller than 5 MB.')
+      return
+    }
+    const path = `avatars/${user.id}.${ext}`
+    const { error } = await supabase.storage.from('avatars').upload(path, file, { upsert: true, contentType: file.type })
+    if (error) {
+      setAvatarError(error.message || 'Could not upload profile photo.')
+      return
+    }
+    const { data: { publicUrl } } = supabase.storage.from('avatars').getPublicUrl(path)
+    await updateProfile({ avatar_url: `${publicUrl}?t=${Date.now()}` })
   }
 
   const categories = [
@@ -209,6 +408,75 @@ export default function SettingsPage({ onBack }) {
   ]
 
   const helpTitleMap = { faq: 'FAQ', contact: 'Contact Us', privacy: 'Privacy Policy' }
+
+  const settingsModals = (
+    <>
+      {showPassphraseModal && (
+        <PassphraseSetupModal
+          userId={user?.id}
+          onClose={() => setShowPassphraseModal(false)}
+          onComplete={() => setHasKeyBackup(true)}
+        />
+      )}
+      {showQRLinkModal && (
+        <QRLinkModal
+          user={user}
+          profile={profile}
+          onClose={() => setShowQRLinkModal(false)}
+        />
+      )}
+      {showAppLockModal && (
+        <AppLockSetupModal
+          onClose={() => {
+            setShowAppLockModal(false)
+            setAppLockOn(isAppLockEnabled())
+          }}
+        />
+      )}
+      {unlinkDeviceId && (
+        <ConfirmDialog
+          title="Unlink Device?"
+          message="This removes the device from your linked devices list. If the device was lost or stolen, reset your encryption key afterwards so it cannot decrypt new messages."
+          confirmLabel="Unlink"
+          danger
+          onConfirm={confirmUnlinkDevice}
+          onCancel={() => setUnlinkDeviceId(null)}
+        />
+      )}
+      {showDeleteAccountConfirm && (
+        <ConfirmDialog
+          title="Delete Account Data?"
+          message="This permanently removes your profile, memberships, linked devices, and encrypted key backup, then signs you out."
+          confirmLabel="Delete Account"
+          danger
+          loading={deletingAccount}
+          onConfirm={confirmDeleteAccount}
+          onCancel={() => setShowDeleteAccountConfirm(false)}
+        />
+      )}
+      {showOverwriteBackupConfirm && (
+        <ConfirmDialog
+          title="Replace Google Drive Backup?"
+          message={`Your existing backup${gdriveBackupMeta?.modifiedTime ? ` from ${new Date(gdriveBackupMeta.modifiedTime).toLocaleString()}` : ''} will be overwritten with your latest chats.`}
+          confirmLabel="Back Up & Replace"
+          loading={gdriveLoading}
+          onConfirm={executeBackupToDrive}
+          onCancel={() => setShowOverwriteBackupConfirm(false)}
+        />
+      )}
+      {showDeleteBackupConfirm && (
+        <ConfirmDialog
+          title="Delete Drive Backup?"
+          message="This permanently deletes your WaveChat backup file from Google Drive. Your current messages in WaveChat will not be affected."
+          confirmLabel="Delete Backup"
+          danger
+          loading={gdriveLoading}
+          onConfirm={confirmDeleteDriveBackup}
+          onCancel={() => setShowDeleteBackupConfirm(false)}
+        />
+      )}
+    </>
+  )
 
   // ── Sub-section render ─────────────────────────────────────────
   if (section) {
@@ -234,6 +502,16 @@ export default function SettingsPage({ onBack }) {
           className="settings-body"
           style={section === 'help' && helpSubPage === 'privacy' ? { maxWidth: 780 } : undefined}
         >
+          {avatarError && (
+            <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.12)', color: 'var(--danger)', fontSize: 12 }}>
+              {avatarError}
+            </div>
+          )}
+          {accountNotice && (
+            <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 8, background: 'var(--bg-elevated)', border: '1px solid var(--border)', color: 'var(--text-secondary)', fontSize: 12 }}>
+              {accountNotice}
+            </div>
+          )}
 
           {/* ── ACCOUNT ── */}
           {section === 'account' && (
@@ -327,7 +605,23 @@ export default function SettingsPage({ onBack }) {
                   </div>
                 )}
                 {encryptionStatus === 'missing-local-key' && (
-                  <div className="settings-row" onClick={async () => { if (resetting) return; setResetting(true); await resetEncryptionKeys(); setResetting(false) }}>
+                  <div className="settings-row" onClick={async () => {
+                    if (resetting) return
+                    setResetting(true)
+                    setAccountNotice('')
+                    const res = await resetEncryptionKeys()
+                    if (res?.error) {
+                      setAccountNotice('Could not reset encryption key: ' + (res.error.message || 'error'))
+                    } else {
+                      const rotRes = await reinitializeAllConversationKeys()
+                      if (rotRes?.error) {
+                        setAccountNotice(rotRes.error.message || 'Could not update chat encryption keys.')
+                      } else {
+                        setAccountNotice('Encryption keys reset and all chats updated.')
+                      }
+                    }
+                    setResetting(false)
+                  }}>
                     <div className="settings-row-left">
                       <div className="settings-row-icon" style={{ color: 'var(--danger)' }}><KeyRound size={16} /></div>
                       <div>
@@ -357,7 +651,13 @@ export default function SettingsPage({ onBack }) {
               <div className="settings-section">
                 <div className="settings-section-title">Account</div>
                 <SettingRow icon={<LogOut size={16} />} label="Log Out" danger onClick={signOut} />
-                <SettingRow icon={<Trash2 size={16} />} label="Delete Account" sub="Permanently delete your account and data" danger />
+                <SettingRow
+                  icon={<Trash2 size={16} />}
+                  label="Delete Account"
+                  sub="Permanently delete your account and data"
+                  danger
+                  onClick={() => setShowDeleteAccountConfirm(true)}
+                />
               </div>
             </>
           )}
@@ -398,7 +698,7 @@ export default function SettingsPage({ onBack }) {
                         </div>
                       </div>
                       <button
-                        onClick={() => handleUnlinkDevice(dev.device_id)}
+                        onClick={() => setUnlinkDeviceId(dev.device_id)}
                         style={{
                           background: 'none', border: 'none', color: 'var(--danger)',
                           fontSize: 12, fontWeight: 600, cursor: 'pointer'
@@ -488,12 +788,12 @@ export default function SettingsPage({ onBack }) {
               {/* App Lock */}
               <div className="settings-section">
                 <div className="settings-section-title">App Lock</div>
-                <div className="settings-row" style={{ cursor: 'default' }}>
+                <div className="settings-row" style={{ cursor: 'pointer' }} onClick={() => setShowAppLockModal(true)}>
                   <div className="settings-row-left">
                     <div className="settings-row-icon"><Lock size={16} /></div>
                     <div>
                       <div className="settings-row-label">PIN Lock</div>
-                      <div className="settings-row-sub">{isAppLockEnabled() ? '🔒 App lock is enabled' : 'App lock is disabled'}</div>
+                      <div className="settings-row-sub">{appLockOn ? '🔒 App lock is enabled' : 'App lock is disabled'}</div>
                     </div>
                   </div>
                   <ChevronRight size={16} color="var(--text-muted)" />
@@ -501,43 +801,43 @@ export default function SettingsPage({ onBack }) {
               </div>
 
               <div className="settings-section">
-                <SettingRow icon={<UserX size={16} />} label="Blocked Users" sub="Manage blocked contacts" right={<ChevronRight size={16} color="var(--text-muted)" />} />
+                <SettingRow
+                  icon={<UserX size={16} />}
+                  label="Blocked Users"
+                  sub="Manage blocked contacts"
+                  onClick={() => {
+                    const next = !showBlockedUsers
+                    setShowBlockedUsers(next)
+                    if (next) loadBlockedUsers()
+                  }}
+                  right={<ChevronRight size={16} color="var(--text-muted)" style={{ transform: showBlockedUsers ? 'rotate(90deg)' : 'none', transition: 'transform 0.2s' }} />}
+                />
+                {showBlockedUsers && (
+                  <div style={{ padding: '0 16px 14px' }}>
+                    {loadingBlocked ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '6px 0' }}>Loading blocked users...</div>
+                    ) : blockedUsersList.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '6px 0' }}>You haven&apos;t blocked anyone.</div>
+                    ) : (
+                      blockedUsersList.map(b => (
+                        <div key={b.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid var(--border)' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <Avatar src={b.avatar_url} name={b.display_name} size={8} />
+                            <span style={{ fontSize: 13 }}>{b.display_name}</span>
+                          </div>
+                          <button
+                            onClick={() => handleUnblockUser(b.id)}
+                            style={{ background: 'none', border: 'none', color: 'var(--accent)', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                          >
+                            Unblock
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
               </div>
             </>
-          )}
-
-          {/* ── CHATS & THEMES ── */}
-          {section === 'chats' && (
-            <div className="settings-section">
-              <div className="settings-section-title">App Theme</div>
-              <div style={{ padding: '0 16px 12px' }}>
-                <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 12 }}>
-                  Select your preferred color theme
-                </div>
-                <div className="theme-picker-grid">
-                  {[
-                    { id: 'default', name: 'Dark Indigo', base: '#0D0E1A', accent: '#7C5CFC' },
-                    { id: 'emerald', name: 'WhatsApp Dark', base: '#0B141A', accent: '#00A884' },
-                    { id: 'cyberpunk', name: 'Cyber Neon', base: '#07070E', accent: '#00E5FF' },
-                    { id: 'amoled', name: 'Midnight OLED', base: '#000000', accent: '#2979FF' },
-                    { id: 'nord', name: 'Nordic Frost', base: '#2E3440', accent: '#88C0D0' },
-                    { id: 'light', name: 'Clean Light', base: '#F0F2F5', accent: '#0066FF' },
-                  ].map(t => (
-                    <div
-                      key={t.id}
-                      className={`theme-card ${currentTheme === t.id ? 'active' : ''}`}
-                      onClick={() => applyTheme(t.id)}
-                    >
-                      <div className="theme-preview-dots">
-                        <div className="theme-dot" style={{ background: t.base }} />
-                        <div className="theme-dot" style={{ background: t.accent }} />
-                      </div>
-                      <span className="theme-card-name">{t.name}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
           )}
 
           {/* ── NOTIFICATIONS ── */}
@@ -737,9 +1037,39 @@ export default function SettingsPage({ onBack }) {
             </>
           )}
 
-          {/* ── CHATS & READ RECEIPTS ── */}
+          {/* ── CHATS: THEME, READ RECEIPTS & GOOGLE DRIVE BACKUP ── */}
           {section === 'chats' && (
             <>
+              <div className="settings-section">
+                <div className="settings-section-title">App Theme</div>
+                <div style={{ padding: '0 16px 12px' }}>
+                  <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 12 }}>
+                    Select your preferred color theme
+                  </div>
+                  <div className="theme-picker-grid">
+                    {[
+                      { id: 'default', name: 'Dark Indigo', base: '#0D0E1A', accent: '#7C5CFC' },
+                      { id: 'emerald', name: 'WhatsApp Dark', base: '#0B141A', accent: '#00A884' },
+                      { id: 'cyberpunk', name: 'Cyber Neon', base: '#07070E', accent: '#00E5FF' },
+                      { id: 'amoled', name: 'Midnight OLED', base: '#000000', accent: '#2979FF' },
+                      { id: 'nord', name: 'Nordic Frost', base: '#2E3440', accent: '#88C0D0' },
+                      { id: 'light', name: 'Clean Light', base: '#F0F2F5', accent: '#0066FF' },
+                    ].map(t => (
+                      <div
+                        key={t.id}
+                        className={`theme-card ${currentTheme === t.id ? 'active' : ''}`}
+                        onClick={() => applyTheme(t.id)}
+                      >
+                        <div className="theme-preview-dots">
+                          <div className="theme-dot" style={{ background: t.base }} />
+                          <div className="theme-dot" style={{ background: t.accent }} />
+                        </div>
+                        <span className="theme-card-name">{t.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
               <div className="settings-section">
                 <div className="settings-section-title">Read Receipts & Ticks</div>
                 <div className="settings-row" onClick={() => {
@@ -796,80 +1126,238 @@ export default function SettingsPage({ onBack }) {
                 )}
               </div>
               <div className="settings-section">
-                <div className="settings-section-title">Google Drive Chat Backup</div>
-                <div style={{ padding: '0 16px 16px' }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12, lineHeight: 1.5 }}>
-                    Back up your encrypted chat history to your personal Google Drive hidden AppData folder.
+                <div className="settings-section-title">Chat Backup</div>
+                <div style={{ padding: '12px 16px 16px' }}>
+                  {/* Last Backup Summary (WhatsApp style) */}
+                  <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start', marginBottom: 16 }}>
+                    <div style={{
+                      width: 40, height: 40, borderRadius: '50%',
+                      background: 'rgba(0, 168, 132, 0.14)',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      flexShrink: 0,
+                    }}>
+                      <Cloud size={20} color="#00a884" />
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 2 }}>
+                        Last Backup
+                      </div>
+                      {!gdriveToken ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                          Connect your Google account to save and restore your WaveChat chats in your private Google Drive app folder.
+                        </div>
+                      ) : gdriveChecking ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                          Checking Google Drive...
+                        </div>
+                      ) : gdriveBackupMeta?.modifiedTime ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                          <div>Google Drive: {new Date(gdriveBackupMeta.modifiedTime).toLocaleString()}</div>
+                          <div>
+                            {gdriveBackupMeta.appProperties?.messageCount
+                              ? `${gdriveBackupMeta.appProperties.messageCount} messages`
+                              : gdriveBackupMeta.name === 'wavechat_backup.enc'
+                                ? 'Older encrypted backup'
+                                : 'Backup saved'}
+                            {gdriveBackupMeta.appProperties?.conversationCount
+                              ? ` · ${gdriveBackupMeta.appProperties.conversationCount} chats`
+                              : ''}
+                            {gdriveBackupMeta.size
+                              ? ` · ${Math.max(1, Math.round(Number(gdriveBackupMeta.size) / 1024))} KB`
+                              : ''}
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                          No backup found yet in this Google Drive account.
+                        </div>
+                      )}
+                    </div>
                   </div>
 
-                  <div style={{ marginBottom: 12 }}>
-                    <label style={{ fontSize: 11, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>Google OAuth Client ID</label>
-                    <input
-                      type="text"
-                      className="form-input"
-                      placeholder="e.g. 123456789-abc.apps.googleusercontent.com"
-                      value={gdriveClientId}
-                      onChange={e => setGdriveClientId(e.target.value)}
-                      style={{ fontSize: 12, padding: '6px 10px' }}
-                    />
+                  {/* Primary Action Button (WhatsApp style single button) */}
+                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 16 }}>
+                    {gdriveToken ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleBackupButtonClick}
+                          disabled={gdriveLoading}
+                          style={{
+                            background: '#00a884',
+                            color: '#ffffff',
+                            border: 'none',
+                            borderRadius: 20,
+                            padding: '10px 24px',
+                            fontSize: 13,
+                            fontWeight: 600,
+                            letterSpacing: '0.4px',
+                            cursor: gdriveLoading ? 'not-allowed' : 'pointer',
+                            opacity: gdriveLoading ? 0.65 : 1,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          <Upload size={15} />
+                          {gdriveLoading ? 'BACKING UP...' : 'BACK UP'}
+                        </button>
+                        {gdriveBackupMeta && (
+                          <button
+                            type="button"
+                            onClick={handleRestoreFromDrive}
+                            disabled={gdriveLoading}
+                            className="secondary-btn"
+                            style={{
+                              borderRadius: 20,
+                              padding: '9px 18px',
+                              fontSize: 13,
+                              fontWeight: 500,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 6,
+                            }}
+                          >
+                            <Download size={14} />
+                            Restore
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <GoogleSignInButton
+                        onClick={handleGoogleDriveConnect}
+                        disabled={gdriveLoading}
+                        label={gdriveLoading ? 'Connecting...' : 'Sign in with Google'}
+                      />
+                    )}
                   </div>
 
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                    <button
-                      onClick={handleGoogleDriveConnect}
-                      className="secondary-btn"
-                      style={{ fontSize: 12, padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 6 }}
-                    >
-                      <Cloud size={14} color="var(--accent)" />
-                      {gdriveToken ? 'Re-connect Google Drive' : 'Connect Google Drive'}
-                    </button>
-                  </div>
-
-                  <div style={{ marginBottom: 12 }}>
-                    <label style={{ fontSize: 11, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
-                      12-Word Passphrase (for encrypting/decrypting Drive backup)
-                    </label>
-                    <input
-                      type="password"
-                      className="form-input"
-                      placeholder="Enter 12-word passphrase"
-                      value={passphrasePrompt}
-                      onChange={e => setPassphrasePrompt(e.target.value)}
-                      style={{ fontSize: 12, padding: '6px 10px' }}
-                    />
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      onClick={handleBackupToDrive}
-                      disabled={gdriveLoading || !gdriveToken}
-                      className="primary-btn"
-                      style={{ fontSize: 12, padding: '8px 14px', flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
-                    >
-                      <Upload size={14} />
-                      Back Up Now
-                    </button>
-
-                    <button
-                      onClick={handleRestoreFromDrive}
-                      disabled={gdriveLoading || !gdriveToken}
-                      className="secondary-btn"
-                      style={{ fontSize: 12, padding: '8px 14px', flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
-                    >
-                      <Download size={14} />
-                      Restore Backup
-                    </button>
-                  </div>
-
-                  {gdriveBackupMeta?.modifiedTime && (
-                    <div style={{ marginBottom: 10, fontSize: 11, color: 'var(--text-muted)' }}>
-                      Last Drive backup: {new Date(gdriveBackupMeta.modifiedTime).toLocaleString()}
-                      {gdriveBackupMeta.size ? ` (${Math.max(1, Math.round(Number(gdriveBackupMeta.size) / 1024))} KB)` : ''}
+                  {/* Optional legacy passphrase prompt — only shown if restoring an older v2 encrypted backup */}
+                  {needsLegacyPassphrase && (
+                    <div style={{ marginBottom: 14, padding: 12, borderRadius: 10, background: 'var(--bg-elevated)', border: '1px solid var(--border)' }}>
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                        Your saved backup uses the older recovery passphrase format. Enter it once to restore:
+                      </div>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input
+                          type="password"
+                          className="form-input"
+                          placeholder="Enter old 12-word passphrase"
+                          value={legacyPassphrase}
+                          onChange={e => setLegacyPassphrase(e.target.value)}
+                          style={{ fontSize: 12, padding: '7px 10px', flex: 1 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleRestoreFromDrive}
+                          disabled={gdriveLoading || !legacyPassphrase.trim()}
+                          className="primary-btn"
+                          style={{ width: 'auto', fontSize: 12, padding: '7px 14px' }}
+                        >
+                          Unlock
+                        </button>
+                      </div>
                     </div>
                   )}
 
-                  {gdriveStatus && (
-                    <div style={{ marginTop: 10, fontSize: 12, color: 'var(--accent)', background: 'var(--bg-elevated)', padding: '8px 10px', borderRadius: 8 }}>
+                  {/* Google Account & Frequency Rows (WhatsApp style) */}
+                  <div style={{ borderTop: '1px solid var(--border)', margin: '4px -16px 0', paddingTop: 4 }}>
+                    <div className="settings-row" style={{ cursor: 'default' }}>
+                      <div className="settings-row-left">
+                        <div className="settings-row-icon"><Cloud size={16} /></div>
+                        <div>
+                          <div className="settings-row-label">Google account</div>
+                          <div className="settings-row-sub">
+                            {gdriveToken && gdriveUser?.email
+                              ? gdriveUser.email
+                              : 'Not connected'}
+                          </div>
+                        </div>
+                      </div>
+                      {gdriveToken ? (
+                        <button
+                          type="button"
+                          onClick={handleGoogleDriveDisconnect}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: 'var(--danger)',
+                            fontSize: 12,
+                            fontWeight: 500,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Disconnect
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleGoogleDriveConnect}
+                          disabled={gdriveLoading}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: 'var(--accent)',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Connect
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="settings-row" style={{ cursor: 'default' }}>
+                      <div className="settings-row-left">
+                        <div className="settings-row-icon"><RefreshCw size={16} /></div>
+                        <div>
+                          <div className="settings-row-label">Back up to Google Drive</div>
+                          <div className="settings-row-sub">Saved privately in your Drive app folder</div>
+                        </div>
+                      </div>
+                      <select
+                        value={gdriveFreq}
+                        onChange={e => {
+                          setGdriveFreq(e.target.value)
+                          localStorage.setItem('wavechat_gdrive_freq', e.target.value)
+                        }}
+                        style={{
+                          background: 'var(--bg-elevated)',
+                          border: '1px solid var(--border)',
+                          borderRadius: 6,
+                          color: 'var(--text-primary)',
+                          fontSize: 12,
+                          padding: '5px 8px',
+                        }}
+                      >
+                        <option value="manual">Only when I tap "Back up"</option>
+                        <option value="daily">Daily</option>
+                        <option value="weekly">Weekly</option>
+                        <option value="monthly">Monthly</option>
+                      </select>
+                    </div>
+
+                    {gdriveToken && gdriveBackupMeta?.id && (
+                      <div className="settings-row" onClick={() => setShowDeleteBackupConfirm(true)} style={{ cursor: 'pointer' }}>
+                        <div className="settings-row-left">
+                          <div className="settings-row-icon" style={{ color: 'var(--danger)' }}><Trash2 size={16} /></div>
+                          <div>
+                            <div className="settings-row-label" style={{ color: 'var(--danger)' }}>Delete Drive backup</div>
+                            <div className="settings-row-sub">Remove saved backup file from Google Drive</div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {gdriveError && (
+                    <div style={{ marginTop: 10, fontSize: 12, color: 'var(--danger)', background: 'rgba(239,68,68,0.12)', padding: '8px 12px', borderRadius: 8 }}>
+                      {gdriveError}
+                    </div>
+                  )}
+                  {gdriveStatus && !gdriveError && (
+                    <div style={{ marginTop: 10, fontSize: 12, color: '#00a884', background: 'rgba(0,168,132,0.1)', padding: '8px 12px', borderRadius: 8 }}>
                       {gdriveStatus}
                     </div>
                   )}
@@ -879,6 +1367,7 @@ export default function SettingsPage({ onBack }) {
           )}
           {/* Remaining content omitted for brevity */}
         </div>
+        {settingsModals}
       </div>
     )
   }
@@ -946,21 +1435,7 @@ export default function SettingsPage({ onBack }) {
         </div>
       </div>
 
-      {showPassphraseModal && (
-        <PassphraseSetupModal
-          userId={user?.id}
-          onClose={() => setShowPassphraseModal(false)}
-          onComplete={() => setHasKeyBackup(true)}
-        />
-      )}
-
-      {showQRLinkModal && (
-        <QRLinkModal
-          user={user}
-          profile={profile}
-          onClose={() => setShowQRLinkModal(false)}
-        />
-      )}
+      {settingsModals}
     </div>
   )
 }

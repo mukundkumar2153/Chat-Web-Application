@@ -1,122 +1,81 @@
 import { supabase } from './supabase'
 import { decryptText, getPrivateKey, storePrivateKey, isValidSecretKey } from './crypto'
 import { batchLoadConversationKeys } from './encryption'
-import { encryptPrivateKeyWithPassphrase, decryptPrivateKeyWithPassphrase } from './keyBackup'
+import { decryptPrivateKeyWithPassphrase } from './keyBackup'
 import { saveRestoredMessages } from './localBackupCache'
+import {
+  signInWithGoogleDrive,
+  getGoogleAccessToken,
+  clearGoogleAccessToken,
+  signOutGoogleDrive,
+  initGoogleAuth,
+  getGoogleUser,
+} from './googleAuth'
 
-const GOOGLE_CLIENT_ID_KEY = 'wavechat_gdrive_client_id'
-const GOOGLE_TOKEN_KEY = 'wavechat_gdrive_token'
+const BACKUP_FILE_NAME = 'wavechat_backup.json'
+const LEGACY_BACKUP_FILE_NAME = 'wavechat_backup.enc'
 
-export function getStoredGoogleClientId() {
-  return localStorage.getItem(GOOGLE_CLIENT_ID_KEY) || import.meta.env.VITE_GOOGLE_CLIENT_ID || ''
+export {
+  signInWithGoogleDrive,
+  getGoogleAccessToken,
+  clearGoogleAccessToken,
+  signOutGoogleDrive,
+  initGoogleAuth,
+  getGoogleUser,
 }
 
-export function saveGoogleClientId(clientId) {
-  localStorage.setItem(GOOGLE_CLIENT_ID_KEY, clientId)
+async function driveFetch(url, options = {}) {
+  const token = getGoogleAccessToken()
+  if (!token) {
+    const err = new Error('Please connect your Google account first.')
+    err.code = 401
+    throw err
+  }
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      ...(options.headers || {}),
+      Authorization: `Bearer ${token}`,
+    },
+  })
+  if (res.status === 401) {
+    clearGoogleAccessToken()
+    const err = new Error('Google Drive session expired. Please reconnect your Google account.')
+    err.code = 401
+    throw err
+  }
+  return res
 }
 
 /**
- * Trigger Google OAuth 2.0 Token Popup for Drive AppData scope
+ * Search for an existing WaveChat backup file in the user's hidden Google Drive AppData folder.
+ * Prefers the current simple backup format (wavechat_backup.json), falling back to legacy encrypted backups.
  */
-export function authenticateGoogleDrive({ clientId, onSuccess, onError }) {
-  const targetClientId = clientId || getStoredGoogleClientId()
-  if (!targetClientId) {
-    onError?.(new Error('Google OAuth Client ID is required. Please set it in Settings -> Chats.'))
-    return
-  }
-
-  saveGoogleClientId(targetClientId)
-
-  const redirectUri = window.location.origin
-  const scope = encodeURIComponent('https://www.googleapis.com/auth/drive.appdata')
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(targetClientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=token&scope=${scope}&prompt=consent`
-
-  const popup = window.open(authUrl, 'google_auth_popup', 'width=500,height=600')
-  if (!popup || popup.closed || typeof popup.closed === 'undefined') {
-    onError?.(new Error('Popup blocked by browser. Please allow popups for this site and try again.'))
-    return
-  }
-
-  const timer = setInterval(() => {
-    try {
-      if (!popup || popup.closed) {
-        clearInterval(timer)
-        return
-      }
-      const popupUrl = popup.location.href
-      if (popupUrl && popupUrl.includes('access_token=')) {
-        clearInterval(timer)
-        const hashPart = popupUrl.split('#')[1] || ''
-        const params = new URLSearchParams(hashPart)
-        const accessToken = params.get('access_token')
-        const expiresIn = params.get('expires_in')
-        popup.close()
-
-        if (accessToken) {
-          const authData = {
-            token: accessToken,
-            expiresAt: Date.now() + (parseInt(expiresIn || '3600', 10) * 1000),
-          }
-          localStorage.setItem(GOOGLE_TOKEN_KEY, JSON.stringify(authData))
-          onSuccess?.(authData)
-        } else {
-          onError?.(new Error('Failed to obtain Google access token'))
-        }
-      }
-    } catch {
-      // Cross-origin check throws until redirect happens back to same origin
-    }
-  }, 500)
-}
-
-export function getGoogleAccessToken() {
-  try {
-    const raw = localStorage.getItem(GOOGLE_TOKEN_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    if (Date.now() > parsed.expiresAt) {
-      localStorage.removeItem(GOOGLE_TOKEN_KEY)
-      return null
-    }
-    return parsed.token
-  } catch {
-    return null
-  }
-}
-
-/**
- * Search for existing wavechat_backup.enc file in Google Drive AppData folder
- */
-export async function findDriveBackupFile(accessToken) {
-  const token = accessToken || getGoogleAccessToken()
-  if (!token) throw new Error('Not connected to Google Drive')
-
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='wavechat_backup.enc'&fields=files(id,name,size,modifiedTime)`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-    }
+export async function findDriveBackupFile() {
+  const query = encodeURIComponent(`name='${BACKUP_FILE_NAME}' or name='${LEGACY_BACKUP_FILE_NAME}'`)
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${query}&fields=files(id,name,size,modifiedTime,appProperties)&orderBy=modifiedTime desc`
   )
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    throw new Error(err.error?.message || 'Failed to check Google Drive AppData folder')
+    throw new Error(err.error?.message || 'Could not check Google Drive backups.')
   }
 
   const data = await res.json()
-  return data.files?.[0] || null
+  const files = data.files || []
+  const current = files.find(f => f.name === BACKUP_FILE_NAME)
+  return current || files[0] || null
 }
 
 /**
- * Fetch all user conversations + decrypted messages from Supabase, encrypt with passphrase,
- * and upload to Google Drive AppData folder.
+ * Export user conversations and decrypted messages from Supabase and save them
+ * straight into the user's hidden Google Drive AppData folder (WhatsApp-style).
  */
-export async function uploadChatBackupToDrive({ userId, passphrase, onProgress }) {
-  const token = getGoogleAccessToken()
-  if (!token) throw new Error('Please connect your Google Drive account first')
-  if (!userId) throw new Error('You must be signed in to back up chats')
+export async function uploadChatBackupToDrive({ userId, existingFile, onProgress }) {
+  if (!userId) throw new Error('You must be signed in to WaveChat to back up chats.')
 
-  onProgress?.('Fetching conversations...')
+  onProgress?.('Preparing chats...')
   const { data: memberships, error: memErr } = await supabase
     .from('conversation_members')
     .select('conversation_id, cleared_at, conversations(id, name, is_group, created_at)')
@@ -124,17 +83,17 @@ export async function uploadChatBackupToDrive({ userId, passphrase, onProgress }
 
   if (memErr) throw memErr
 
-  const convList = (memberships || []).map(m => ({
-    ...m.conversations,
-    cleared_at: m.cleared_at,
-  })).filter(c => c?.id)
+  const convList = (memberships || [])
+    .map(m => ({ ...m.conversations, cleared_at: m.cleared_at }))
+    .filter(c => c?.id)
 
   const convIds = convList.map(c => c.id)
 
-  onProgress?.('Unlocking conversation keys...')
-  const keyMap = await batchLoadConversationKeys({ conversationIds: convIds, myUserId: userId })
+  onProgress?.('Reading chat messages...')
+  const keyMap = convIds.length > 0
+    ? await batchLoadConversationKeys({ conversationIds: convIds, myUserId: userId })
+    : new Map()
 
-  onProgress?.('Exporting & decrypting messages...')
   const exportedMessages = []
   if (convIds.length > 0) {
     const { data: rawMessages, error: msgErr } = await supabase
@@ -172,92 +131,103 @@ export async function uploadChatBackupToDrive({ userId, passphrase, onProgress }
     }
   }
 
-  onProgress?.(`Encrypting ${exportedMessages.length} messages...`)
-  const jsonPayload = JSON.stringify({
-    version: 2,
+  onProgress?.(`Uploading ${exportedMessages.length} messages to Google Drive...`)
+  const backupPayload = {
+    version: 3,
     userId,
     exported_at: new Date().toISOString(),
     privateKey: getPrivateKey(userId) || null,
     conversations: convList,
     messages: exportedMessages,
-  })
+  }
+  const fileContent = JSON.stringify(backupPayload)
 
-  const encryptedObj = await encryptPrivateKeyWithPassphrase(jsonPayload, passphrase)
-  const fileContent = JSON.stringify(encryptedObj)
-
-  onProgress?.('Checking existing cloud backups...')
-  const existingFile = await findDriveBackupFile(token)
+  const targetFile = existingFile !== undefined ? existingFile : await findDriveBackupFile()
+  const isUpdatingCurrent = targetFile && targetFile.name === BACKUP_FILE_NAME
 
   const metadata = {
-    name: 'wavechat_backup.enc',
-    parents: existingFile ? [] : ['appDataFolder'],
+    name: BACKUP_FILE_NAME,
+    parents: isUpdatingCurrent ? undefined : ['appDataFolder'],
     mimeType: 'application/json',
+    appProperties: {
+      messageCount: String(exportedMessages.length),
+      conversationCount: String(convList.length),
+      version: '3',
+    },
   }
 
   const formData = new FormData()
   formData.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }))
   formData.append('file', new Blob([fileContent], { type: 'application/json' }))
 
-  onProgress?.('Uploading to Google Drive AppData...')
-  const uploadUrl = existingFile
-    ? `https://www.googleapis.com/upload/drive/v3/files/${existingFile.id}?uploadType=multipart`
-    : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&spaces=appDataFolder`
+  const uploadUrl = isUpdatingCurrent
+    ? `https://www.googleapis.com/upload/drive/v3/files/${targetFile.id}?uploadType=multipart&fields=id,name,size,modifiedTime,appProperties`
+    : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&spaces=appDataFolder&fields=id,name,size,modifiedTime,appProperties`
 
-  const res = await fetch(uploadUrl, {
-    method: existingFile ? 'PATCH' : 'POST',
-    headers: { Authorization: `Bearer ${token}` },
+  const res = await driveFetch(uploadUrl, {
+    method: isUpdatingCurrent ? 'PATCH' : 'POST',
     body: formData,
   })
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    throw new Error(err.error?.message || 'Failed to upload backup to Google Drive')
+    throw new Error(err.error?.message || 'Could not upload backup to Google Drive.')
   }
 
   const uploaded = await res.json()
-  onProgress?.(`Backed up ${exportedMessages.length} messages across ${convList.length} chats!`)
-  return { ...uploaded, messageCount: exportedMessages.length, conversationCount: convList.length }
+  return {
+    ...uploaded,
+    messageCount: exportedMessages.length,
+    conversationCount: convList.length,
+  }
 }
 
 /**
- * Download and decrypt chat backup file from Google Drive AppData,
- * restoring the E2EE private key (if missing) and caching decrypted messages locally.
+ * Download and restore backup from Google Drive AppData.
+ * Supports one-tap restore for v3 backups and optional passphrase unlock for legacy v2 backups.
  */
 export async function downloadChatBackupFromDrive({ userId, passphrase, onProgress }) {
-  const token = getGoogleAccessToken()
-  if (!token) throw new Error('Please connect your Google Drive account first')
+  onProgress?.('Finding your backup in Google Drive...')
+  const backupFile = await findDriveBackupFile()
+  if (!backupFile) throw new Error('No WaveChat backup found in this Google Drive account.')
 
-  onProgress?.('Searching for backup in Google Drive...')
-  const backupFile = await findDriveBackupFile(token)
-  if (!backupFile) throw new Error('No WaveChat backup found in your Google Drive')
-
-  onProgress?.('Downloading cloud backup...')
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${backupFile.id}?alt=media`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-
-  if (!res.ok) throw new Error('Failed to download backup file from Google Drive')
-
-  const fileContentText = await res.text()
-  let encryptedObj
-  try {
-    encryptedObj = JSON.parse(fileContentText)
-  } catch {
-    throw new Error('Corrupted cloud backup file format')
+  onProgress?.('Downloading backup...')
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files/${backupFile.id}?alt=media`
+  )
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.error?.message || 'Could not download backup from Google Drive.')
   }
 
-  onProgress?.('Decrypting backup with recovery passphrase...')
-  const decryptedJson = await decryptPrivateKeyWithPassphrase(
-    encryptedObj.encrypted_private_key,
-    encryptedObj.salt,
-    encryptedObj.iv,
-    passphrase
-  )
+  const rawText = await res.text()
+  let parsed
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    throw new Error('The backup file in Google Drive appears to be damaged.')
+  }
 
-  const backupData = JSON.parse(decryptedJson)
+  let backupData = parsed
+  // Legacy v2 passphrase-encrypted backup support
+  if (parsed?.encrypted_private_key && parsed?.salt && parsed?.iv) {
+    if (!passphrase) {
+      const err = new Error('This older backup requires your 12-word recovery passphrase to unlock.')
+      err.needsPassphrase = true
+      throw err
+    }
+    onProgress?.('Unlocking older encrypted backup...')
+    const decryptedJson = await decryptPrivateKeyWithPassphrase(
+      parsed.encrypted_private_key,
+      parsed.salt,
+      parsed.iv,
+      passphrase
+    )
+    backupData = JSON.parse(decryptedJson)
+  }
 
   if (backupData.userId && userId && backupData.userId !== userId) {
-    throw new Error('This backup belongs to a different WaveChat account')
+    throw new Error('This backup belongs to a different WaveChat account.')
   }
 
   let keyRestored = false
@@ -268,19 +238,29 @@ export async function downloadChatBackupFromDrive({ userId, passphrase, onProgre
 
   const restoredMessages = Array.isArray(backupData.messages) ? backupData.messages : []
   if (restoredMessages.length > 0) {
-    onProgress?.(`Restoring ${restoredMessages.length} messages locally...`)
+    onProgress?.(`Restoring ${restoredMessages.length} messages...`)
     await saveRestoredMessages(restoredMessages)
   }
 
   const convCount = Array.isArray(backupData.conversations) ? backupData.conversations.length : 0
-  onProgress?.(
-    `Restored ${restoredMessages.length} messages across ${convCount} chats${keyRestored ? ' + encryption key' : ''}!`
-  )
-
   return {
     ...backupData,
     messageCount: restoredMessages.length,
     conversationCount: convCount,
     keyRestored,
+  }
+}
+
+/**
+ * Permanently remove the WaveChat backup file from Google Drive AppData.
+ */
+export async function deleteDriveBackupFile(fileId) {
+  if (!fileId) return
+  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+    method: 'DELETE',
+  })
+  if (!res.ok && res.status !== 204) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.error?.message || 'Could not delete backup from Google Drive.')
   }
 }

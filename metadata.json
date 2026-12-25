@@ -1,0 +1,6 @@
+{
+  "name": "WaveChat",
+  "description": "A real-time encrypted chat application with voice and video calls, group chats, QR device linking, and customizable themes.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

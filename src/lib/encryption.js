@@ -4,6 +4,24 @@ import {
   cacheConversationKey, getCachedConversationKey, getPrivateKey,
 } from './crypto'
 
+const autoCreateBlocked = new Set()
+
+export function clearAutoCreateBlocked(conversationId) {
+  if (conversationId) autoCreateBlocked.delete(conversationId)
+  else autoCreateBlocked.clear()
+}
+
+function formatKeyWriteError(err) {
+  if (err?.code === '42501') {
+    const friendly = new Error(
+      'Database permission blocked updating chat encryption keys (Supabase RLS on conversation_keys). Run the updated conversation_keys policy in Supabase SQL Editor and retry.'
+    )
+    friendly.code = '42501'
+    return friendly
+  }
+  return err
+}
+
 /**
  * Create a brand new conversation key and wrap it for every member
  * (including the creator). Call this ONCE right after a conversation
@@ -39,13 +57,19 @@ export async function createAndDistributeConversationKey({ conversationId, membe
     })
   }
 
-  if (rows.length) {
-    const { error: insErr } = await supabase
-      .from('conversation_keys')
-      .upsert(rows, { onConflict: 'conversation_id,user_id' })
-    if (insErr) throw insErr
+  if (!rows.length) {
+    throw new Error('Could not set up encryption keys — no participant public keys were found.')
   }
 
+  const { error: insErr } = await supabase
+    .from('conversation_keys')
+    .upsert(rows, { onConflict: 'conversation_id,user_id' })
+  if (insErr) {
+    if (insErr.code === '42501') autoCreateBlocked.add(conversationId)
+    throw formatKeyWriteError(insErr)
+  }
+
+  autoCreateBlocked.delete(conversationId)
   cacheConversationKey(conversationId, keyBytes)
   return keyBytes
 }
@@ -74,6 +98,7 @@ export async function getConversationKey({ conversationId, myUserId }) {
   // Auto-heal ONLY if the conversation has NO keys at all yet (legacy unencrypted chat).
   // Never generate a new key if another member already created one, as that would split-brain the chat.
   if (!row) {
+    if (autoCreateBlocked.has(conversationId)) return null
     try {
       const { data: anyExistingKey } = await supabase
         .from('conversation_keys')
@@ -100,7 +125,10 @@ export async function getConversationKey({ conversationId, myUserId }) {
         return keyBytes
       }
     } catch (e) {
-      console.error('Failed auto-creating conversation key:', e)
+      if (e?.code === '42501') {
+        autoCreateBlocked.add(conversationId)
+      }
+      console.warn('Could not initialize conversation key:', e?.message || e)
     }
     return null
   }
@@ -115,12 +143,17 @@ export async function getConversationKey({ conversationId, myUserId }) {
   if (profErr) console.error('Error fetching sender profile:', profErr)
   if (!senderProfile?.public_key) return null
 
-  const keyBytes = unwrapKeyForMe({
-    encryptedKeyBase64: row.encrypted_key,
-    nonceBase64: row.nonce,
-    senderPublicKeyBase64: senderProfile.public_key,
-    mySecretKeyBase64: mySecretKey,
-  })
+  let keyBytes = null
+  try {
+    keyBytes = unwrapKeyForMe({
+      encryptedKeyBase64: row.encrypted_key,
+      nonceBase64: row.nonce,
+      senderPublicKeyBase64: senderProfile.public_key,
+      mySecretKeyBase64: mySecretKey,
+    })
+  } catch {
+    return null
+  }
   if (!keyBytes) return null
 
   cacheConversationKey(conversationId, keyBytes)
@@ -156,7 +189,7 @@ export async function shareKeyWithNewMember({ conversationId, newMemberUserId, m
     encrypted_key,
     nonce,
   }, { onConflict: 'conversation_id,user_id' })
-  if (shareErr) throw shareErr
+  if (shareErr) throw formatKeyWriteError(shareErr)
 }
 
 /**

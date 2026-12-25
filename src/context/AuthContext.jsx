@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import {
-  generateIdentityKeyPair, storePrivateKey, getPrivateKey, hasPrivateKey, clearKeyCache, derivePublicKeyFromSecret,
+  generateIdentityKeyPair, storePrivateKey, getPrivateKey, hasPrivateKey, clearPrivateKey, clearKeyCache, derivePublicKeyFromSecret,
 } from '../lib/crypto'
 
 const AuthContext = createContext({})
@@ -32,6 +32,37 @@ export function AuthProvider({ children }) {
 
     return () => subscription.unsubscribe()
   }, [])
+
+  useEffect(() => {
+    if (!user?.id) return
+    let myDeviceId = null
+    try {
+      myDeviceId = localStorage.getItem(`wavechat_device_id_${user.id}`)
+    } catch {
+      return
+    }
+    if (!myDeviceId) return
+
+    const ch = supabase
+      .channel(`user-device:${user.id}`)
+      .on('broadcast', { event: 'force-unlink' }, async (payload) => {
+        if (payload?.payload?.deviceId === myDeviceId) {
+          try {
+            localStorage.removeItem(`wavechat_device_id_${user.id}`)
+          } catch {
+            // ignore storage errors
+          }
+          clearPrivateKey(user.id)
+          clearKeyCache()
+          await supabase.auth.signOut()
+        }
+      })
+      .subscribe()
+
+    return () => {
+      supabase.removeChannel(ch)
+    }
+  }, [user?.id])
 
   async function fetchProfile(userId) {
     const { data } = await supabase

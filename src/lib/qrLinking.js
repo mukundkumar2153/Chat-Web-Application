@@ -252,6 +252,11 @@ export function scanAndConnectDevice({ qrDataString, deviceName, needsSession = 
         }
 
         storePrivateKey(userId, privateKeyStr)
+        try {
+          localStorage.setItem(`wavechat_device_id_${userId}`, deviceId)
+        } catch {
+          // ignore storage errors
+        }
 
         if (needsSession) {
           const { data: current } = await supabase.auth.getSession()
@@ -317,7 +322,9 @@ export async function fetchLinkedDevices(userId) {
 }
 
 /**
- * Revoke / Unlink a device
+ * Revoke / Unlink a device.
+ * Deletes the device record and emits a best-effort force-unlink event so active tabs sign out.
+ * Note: Full cryptographic revocation against a lost/compromised device requires rotating keys.
  */
 export async function revokeLinkedDevice(userId, deviceId) {
   const { error } = await supabase
@@ -327,4 +334,25 @@ export async function revokeLinkedDevice(userId, deviceId) {
     .eq('device_id', deviceId)
 
   if (error) throw error
+
+  try {
+    const ch = supabase.channel(`user-device:${userId}`)
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 1500)
+      ch.subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          clearTimeout(t)
+          resolve()
+        }
+      })
+    })
+    await ch.send({
+      type: 'broadcast',
+      event: 'force-unlink',
+      payload: { deviceId },
+    })
+    setTimeout(() => supabase.removeChannel(ch), 1000)
+  } catch {
+    // Best-effort notification
+  }
 }
