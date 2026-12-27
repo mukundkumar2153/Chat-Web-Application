@@ -1,6 +1,7 @@
 import { supabase } from './supabase'
 import { decryptText, getPrivateKey, storePrivateKey, isValidSecretKey } from './crypto'
 import { batchLoadConversationKeys } from './encryption'
+import { isMessageStarred } from './starredMessages'
 import { decryptPrivateKeyWithPassphrase } from './keyBackup'
 import { saveRestoredMessages } from './localBackupCache'
 import {
@@ -98,7 +99,7 @@ export async function uploadChatBackupToDrive({ userId, existingFile, onProgress
   if (convIds.length > 0) {
     const { data: rawMessages, error: msgErr } = await supabase
       .from('messages')
-      .select('id, conversation_id, sender_id, content, nonce, message_type, created_at, deleted_at, reply_to_id, starred_by')
+      .select('id, conversation_id, sender_id, content, nonce, message_type, created_at, deleted_at, reply_to_id')
       .in('conversation_id', convIds)
       .is('deleted_at', null)
       .order('created_at', { ascending: true })
@@ -125,7 +126,7 @@ export async function uploadChatBackupToDrive({ userId, existingFile, onProgress
           message_type: m.message_type,
           created_at: m.created_at,
           reply_to_id: m.reply_to_id || null,
-          starred_by: m.starred_by || [],
+          starred_by: isMessageStarred(userId, m.id) ? [userId] : [],
         })
       }
     }

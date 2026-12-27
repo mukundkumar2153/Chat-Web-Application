@@ -3,6 +3,7 @@
   "appId": "1:310350987499:web:cded26fea31535352b7eae",
   "apiKey": "AIzaSyAbvCGAcTtTq1P5tBidmmyq-VVbYXRhnDs",
   "authDomain": "gen-lang-client-0136279599.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-wavechat-feb1d1a6-6ba3-4be0-b8d6-8c891e262baf",
   "storageBucket": "gen-lang-client-0136279599.firebasestorage.app",
   "messagingSenderId": "310350987499",
   "measurementId": "",

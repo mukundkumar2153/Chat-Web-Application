@@ -5,6 +5,9 @@ import { encryptText, decryptText, hasPrivateKey } from '../lib/crypto'
 import { getConversationKey, batchLoadConversationKeys, createAndDistributeConversationKey, clearAutoCreateBlocked } from '../lib/encryption'
 import { encryptAndUploadFile } from '../lib/media'
 import { getRestoredMessagesMap } from '../lib/localBackupCache'
+import { mergeStarredBy, isMessageStarred, setMessageStarred } from '../lib/starredMessages'
+import { applyContactOverrideToUser, getLocalClearedAt, CONTACT_OVERRIDES_CHANGED_EVENT } from '../lib/contactOverrides'
+import { notifyIncomingMessage, formatMessageNotificationBody, setTabUnreadCount } from '../lib/notifications'
 
 const ChatContext = createContext({})
 
@@ -12,7 +15,7 @@ const ChatContext = createContext({})
 const UNDECRYPTABLE = '🔒 Unable to decrypt this message'
 
 export function ChatProvider({ children }) {
-  const { user } = useAuth()
+  const { user, profile } = useAuth()
   const [conversations, setConversations] = useState([])
   const [activeConversation, setActiveConversation] = useState(null)
   const [messages, setMessages] = useState([])
@@ -32,14 +35,28 @@ export function ChatProvider({ children }) {
   const activeConvRef = useRef(null)
   useEffect(() => { activeConvRef.current = activeConversation }, [activeConversation])
 
+  const conversationsRef = useRef([])
   const conversationIdsRef = useRef(new Set())
-  useEffect(() => { conversationIdsRef.current = new Set(conversations.map(c => c.id)) }, [conversations])
+  useEffect(() => {
+    conversationsRef.current = conversations
+    conversationIdsRef.current = new Set(conversations.map(c => c.id))
+    const totalUnread = conversations.reduce((sum, c) => (
+      mutedConvIds.has(c.id) ? sum : sum + (c.unread_count || 0)
+    ), 0)
+    setTabUnreadCount(totalUnread)
+  }, [conversations, mutedConvIds])
 
   const messagesRef = useRef([])
   useEffect(() => { messagesRef.current = messages }, [messages])
 
   const blockedByMeRef = useRef(new Set())
   useEffect(() => { blockedByMeRef.current = blockedByMeIds }, [blockedByMeIds])
+
+  const mutedConvIdsRef = useRef(new Set())
+  useEffect(() => { mutedConvIdsRef.current = mutedConvIds }, [mutedConvIds])
+
+  const profileRef = useRef(null)
+  useEffect(() => { profileRef.current = profile }, [profile])
 
   const fetchConvosTimerRef = useRef(null)
   const typingTimersRef = useRef(new Map())
@@ -63,6 +80,24 @@ export function ChatProvider({ children }) {
     } catch {
       setDisappearingMap({})
     }
+  }, [user?.id])
+
+  useEffect(() => {
+    if (!user?.id) return
+    const onOverridesChanged = () => {
+      setConversations(prev => prev.map(c => (
+        !c.is_group && c.other_user?.id
+          ? { ...c, other_user: applyContactOverrideToUser(user.id, c.other_user) }
+          : c
+      )))
+      setActiveConversation(prev => (
+        prev && !prev.is_group && prev.other_user?.id
+          ? { ...prev, other_user: applyContactOverrideToUser(user.id, prev.other_user) }
+          : prev
+      ))
+    }
+    window.addEventListener(CONTACT_OVERRIDES_CHANGED_EVENT, onOverridesChanged)
+    return () => window.removeEventListener(CONTACT_OVERRIDES_CHANGED_EVENT, onOverridesChanged)
   }, [user?.id])
 
   const toggleMuteConversation = useCallback((conversationId) => {
@@ -259,6 +294,10 @@ export function ChatProvider({ children }) {
           profileMap[nick.contact_id].display_name = `${nick.first_name || ''} ${nick.last_name || ''}`.trim()
         }
       }
+      // Apply private per-user contact overrides (name + phone number) on top
+      for (const id of Object.keys(profileMap)) {
+        profileMap[id] = applyContactOverrideToUser(user.id, profileMap[id])
+      }
 
       // Group recent messages by conversation_id (first hit per conv is the latest because of DESC order)
       const latestMsgByConv = new Map()
@@ -282,7 +321,13 @@ export function ChatProvider({ children }) {
           conv.other_user = otherId ? (profileMap[otherId] || null) : null
         }
 
-        const effectiveReadCutoff = [cm.last_read_at, cm.cleared_at]
+        const localCleared = getLocalClearedAt(user.id, conv.id)
+        const effectiveCleared = [cm.cleared_at, localCleared]
+          .filter(Boolean)
+          .sort((a, b) => new Date(a) - new Date(b))
+          .pop() || null
+
+        const effectiveReadCutoff = [cm.last_read_at, effectiveCleared]
           .filter(Boolean)
           .sort((a, b) => new Date(a) - new Date(b))
           .pop() || '1970-01-01'
@@ -317,8 +362,8 @@ export function ChatProvider({ children }) {
           lastMsgRaw = fallbackLast || null
         }
 
-        // Respect cleared_at so cleared chats don't keep showing old message previews
-        if (lastMsgRaw && cm.cleared_at && new Date(lastMsgRaw.created_at) <= new Date(cm.cleared_at)) {
+        // Respect cleared_at (remote + local) so cleared chats don't keep showing old message previews
+        if (lastMsgRaw && effectiveCleared && new Date(lastMsgRaw.created_at) <= new Date(effectiveCleared)) {
           lastMsgRaw = null
         }
 
@@ -370,7 +415,7 @@ export function ChatProvider({ children }) {
     if (!conversationId || !user) return
     setLoadingMessages(true)
 
-    let clearedAt = null
+    let remoteClearedAt = null
     try {
       const { data: memberRow } = await supabase
         .from('conversation_members')
@@ -378,10 +423,15 @@ export function ChatProvider({ children }) {
         .eq('conversation_id', conversationId)
         .eq('user_id', user.id)
         .maybeSingle()
-      clearedAt = memberRow?.cleared_at || null
+      remoteClearedAt = memberRow?.cleared_at || null
     } catch {
       // cleared_at column optional
     }
+    const localClearedAt = getLocalClearedAt(user.id, conversationId)
+    const clearedAt = [remoteClearedAt, localClearedAt]
+      .filter(Boolean)
+      .sort((a, b) => new Date(a).getTime() - new Date(b).getTime())
+      .pop() || null
 
     const restoredMap = await getRestoredMessagesMap(conversationId)
 
@@ -431,6 +481,7 @@ export function ChatProvider({ children }) {
 
     const populatedData = rows.map(m => ({
       ...m,
+      starred_by: mergeStarredBy(user.id, m),
       profiles: profileMap[m.sender_id] || null,
       reply_to: m.reply_to ? {
         ...m.reply_to,
@@ -670,13 +721,15 @@ export function ChatProvider({ children }) {
   }, [user, fetchConversations])
 
   const toggleStarMessage = useCallback(async (msg) => {
-    const isStarred = (msg.starred_by || []).includes(user.id)
-    const newArr = isStarred ? msg.starred_by.filter(id => id !== user.id) : [...(msg.starred_by || []), user.id]
-    const { error } = await supabase.from('messages').update({ starred_by: newArr }).eq('id', msg.id)
-    if (error) {
-      console.error('Star toggle failed:', error)
-      return { error }
-    }
+    if (!user?.id || !msg?.id) return { error: new Error('Missing message or user') }
+    const currentlyStarred = isMessageStarred(user.id, msg.id, msg.starred_by)
+    const nextStarred = !currentlyStarred
+    const convId = msg.conversation_id || activeConvRef.current?.id || null
+    setMessageStarred(user.id, msg.id, convId, nextStarred)
+    const base = Array.isArray(msg.starred_by) ? msg.starred_by : []
+    const newArr = nextStarred
+      ? (base.includes(user.id) ? base : [...base, user.id])
+      : base.filter(id => id !== user.id)
     setMessages(prev => prev.map(m => m.id === msg.id ? { ...m, starred_by: newArr } : m))
     return { error: null }
   }, [user])
@@ -807,7 +860,11 @@ export function ChatProvider({ children }) {
         filter: `conversation_id=eq.${activeConversation.id}`,
       }, (payload) => {
         setMessages(prev => prev.map(m => m.id === payload.new.id
-          ? { ...m, deleted_at: payload.new.deleted_at, starred_by: payload.new.starred_by ?? m.starred_by }
+          ? {
+              ...m,
+              deleted_at: payload.new.deleted_at,
+              starred_by: mergeStarredBy(user.id, { ...m, starred_by: payload.new.starred_by ?? m.starred_by }),
+            }
           : m
         ))
       })
@@ -877,11 +934,71 @@ export function ChatProvider({ children }) {
     if (!user) return
     const channel = supabase
       .channel('global-messages')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (payload) => {
-        const convId = payload.new.conversation_id
-        if (!conversationIdsRef.current.has(convId)) return
-        if (blockedByMeRef.current.has(payload.new.sender_id)) return
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, async (payload) => {
+        const incoming = payload.new
+        const convId = incoming?.conversation_id
+        if (!convId || !conversationIdsRef.current.has(convId)) return
+        if (blockedByMeRef.current.has(incoming.sender_id)) return
         scheduleFetchConversations()
+
+        // Notify recipient for incoming messages from others (unless muted)
+        if (incoming.sender_id === user.id) return
+        if (mutedConvIdsRef.current.has(convId)) return
+
+        const isViewingThisChat = activeConvRef.current?.id === convId
+        const tabHidden = typeof document !== 'undefined' && (document.visibilityState !== 'visible' || !document.hasFocus())
+        if (isViewingThisChat && !tabHidden) return
+
+        try {
+          const conv = conversationsRef.current.find(c => c.id === convId)
+          let senderName = conv?.other_user?.display_name || 'New message'
+          let senderAvatar = conv?.other_user?.avatar_url || null
+          if (conv?.is_group || !conv?.other_user || conv.other_user.id !== incoming.sender_id) {
+            const { data: sp } = await supabase
+              .from('profiles')
+              .select('id, display_name, avatar_url')
+              .eq('id', incoming.sender_id)
+              .maybeSingle()
+            if (sp) {
+              const adjusted = applyContactOverrideToUser(user.id, sp)
+              senderName = adjusted.display_name || senderName
+              senderAvatar = adjusted.avatar_url || senderAvatar
+            }
+          } else {
+            const adjusted = applyContactOverrideToUser(user.id, conv.other_user)
+            senderName = adjusted.display_name || senderName
+            senderAvatar = adjusted.avatar_url || senderAvatar
+          }
+
+          let plainContent = ''
+          if (incoming.content && incoming.nonce) {
+            try {
+              const key = await getConversationKey({ conversationId: convId, myUserId: user.id })
+              if (key) {
+                plainContent = decryptText(incoming.content, incoming.nonce, key) || ''
+              }
+            } catch {}
+          } else if (incoming.content && !incoming.nonce) {
+            plainContent = incoming.content
+          }
+
+          const body = formatMessageNotificationBody({
+            message_type: incoming.message_type,
+            plainContent,
+          })
+
+          notifyIncomingMessage({
+            userId: user.id,
+            profileNotifsEnabled: profileRef.current?.notifications_enabled ?? true,
+            messageId: incoming.id,
+            conversationId: convId,
+            senderName,
+            senderAvatar,
+            groupName: conv?.is_group ? conv.name : null,
+            body,
+            isViewingThisChat,
+          })
+        } catch {}
       })
       .on('postgres_changes', {
         event: 'INSERT', schema: 'public', table: 'conversation_members', filter: `user_id=eq.${user.id}`,

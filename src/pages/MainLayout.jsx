@@ -7,12 +7,15 @@ import NewGroupModal from '../components/chat/NewGroupModal'
 import ContactInfoPanel from '../components/chat/ContactInfoPanel'
 import StarredMessagesModal from '../components/chat/StarredMessagesModal'
 import CallModal from '../components/chat/CallModal'
+import NotificationCenter from '../components/chat/NotificationCenter'
+import { OPEN_CONVERSATION_EVENT } from '../lib/notifications'
 import { useChat } from '../context/ChatContext'
 
 export default function MainLayout() {
   const { activeConversation, setActiveConversation, conversations, markAllAsRead } = useChat()
   const [activeTab, setActiveTab] = useState('chats')
   const [showSettings, setShowSettings] = useState(false)
+  const [settingsInitialSection, setSettingsInitialSection] = useState(null)
   const [showNewChat, setShowNewChat] = useState(false)
   const [showNewGroup, setShowNewGroup] = useState(false)
   const [showContactInfo, setShowContactInfo] = useState(false)
@@ -25,6 +28,25 @@ export default function MainLayout() {
       setShowSettings(false)
     }
   }, [activeConversation])
+
+  // Open chat directly when user clicks a browser/OS notification
+  const openConversationById = (convId) => {
+    const target = conversations.find(c => c.id === convId)
+    if (target) {
+      setShowSettings(false)
+      setActiveTab('chats')
+      setActiveConversation(target)
+    }
+  }
+
+  useEffect(() => {
+    const handler = (e) => {
+      const convId = e.detail?.conversationId
+      if (convId) openConversationById(convId)
+    }
+    window.addEventListener(OPEN_CONVERSATION_EVENT, handler)
+    return () => window.removeEventListener(OPEN_CONVERSATION_EVENT, handler)
+  }, [conversations, setActiveConversation])
 
   // ── Global keyboard shortcuts ──────────────────────────────────
   useEffect(() => {
@@ -75,14 +97,18 @@ export default function MainLayout() {
         setActiveTab={(tab) => { setActiveTab(tab); setShowSettings(false) }}
         onNewChat={() => setShowNewChat(true)}
         onNewGroup={() => setShowNewGroup(true)}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => { setSettingsInitialSection(null); setShowSettings(true) }}
+        onOpenLinkedDevices={() => { setSettingsInitialSection('devices'); setShowSettings(true) }}
         onOpenStarred={() => setShowStarred(true)}
       />
 
       {/* Main content area */}
       <div className="main-content">
         {showSettings ? (
-          <SettingsPage onBack={() => setShowSettings(false)} />
+          <SettingsPage
+            initialSection={settingsInitialSection}
+            onBack={() => { setShowSettings(false); setSettingsInitialSection(null) }}
+          />
         ) : (
           <ChatWindow
             onBack={() => setActiveConversation(null)}
@@ -112,6 +138,9 @@ export default function MainLayout() {
 
       {/* Call Modal - portal style, fixed overlay, only shows during active call */}
       <CallModal />
+
+      {/* Incoming message toast banners & one-time browser alert prompt */}
+      <NotificationCenter onOpenConversation={openConversationById} />
     </div>
   )
 }

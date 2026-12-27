@@ -1,17 +1,12 @@
-import { initializeApp, getApps, getApp } from 'firebase/app'
 import {
-  getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   onAuthStateChanged,
   signOut as firebaseSignOut,
 } from 'firebase/auth'
-import firebaseConfig from '../../firebase-applet-config.json'
+import { firebaseAuth } from './firebase'
 
 export const DRIVE_APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata'
-
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig)
-const auth = getAuth(app)
 
 const provider = new GoogleAuthProvider()
 provider.addScope(DRIVE_APPDATA_SCOPE)
@@ -23,7 +18,7 @@ let cachedAccessToken = null
 let cachedUser = null
 
 export function initGoogleAuth(onAuthSuccess, onAuthFailure) {
-  return onAuthStateChanged(auth, (user) => {
+  return onAuthStateChanged(firebaseAuth, (user) => {
     if (user) {
       cachedUser = user
       if (cachedAccessToken) {
@@ -43,10 +38,10 @@ export function initGoogleAuth(onAuthSuccess, onAuthFailure) {
 export async function signInWithGoogleDrive() {
   try {
     isSigningIn = true
-    const result = await signInWithPopup(auth, provider)
+    const result = await signInWithPopup(firebaseAuth, provider)
     const credential = GoogleAuthProvider.credentialFromResult(result)
     if (!credential?.accessToken) {
-      throw new Error('Could not get Google Drive permission. Please try again.')
+      throw new Error('Could not get Google permission. Please try again.')
     }
     cachedUser = result.user
     cachedAccessToken = credential.accessToken
@@ -65,11 +60,11 @@ export function clearGoogleAccessToken() {
 }
 
 export function getGoogleUser() {
-  return cachedUser || auth.currentUser
+  return cachedUser || firebaseAuth.currentUser
 }
 
 export async function signOutGoogleDrive() {
   cachedAccessToken = null
   cachedUser = null
-  await firebaseSignOut(auth)
+  await firebaseSignOut(firebaseAuth)
 }

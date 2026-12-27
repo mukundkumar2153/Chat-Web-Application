@@ -3,7 +3,7 @@ import {
   ArrowLeft, Camera, Bell, Lock, Shield, UserX, LogOut, Trash2,
   ChevronRight, Eye, ShieldCheck, AlertTriangle, KeyRound,
   Monitor, MessageSquare, Video, Keyboard, HelpCircle, Key,
-  Mic, VideoIcon, Smartphone, QrCode, Cloud, Upload, Download, Plus, CheckCircle, RefreshCw
+  Mic, VideoIcon, Smartphone, QrCode, Cloud, Upload, Download, Plus, CheckCircle, RefreshCw, Volume2
 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
@@ -17,7 +17,18 @@ import AppLockSetupModal from './AppLockSetupModal'
 import ConfirmDialog from './ConfirmDialog'
 import { FaqView, ContactUsView, PrivacyPolicyView } from './HelpViews'
 import { fetchKeyBackupFromSupabase } from '../../lib/keyBackup'
-import { fetchLinkedDevices, revokeLinkedDevice } from '../../lib/qrLinking'
+import { fetchLinkedDevices, revokeLinkedDevice, detectBrowserDeviceName } from '../../lib/qrLinking'
+import { getLocalRecordingPref, setLocalRecordingPref } from '../../lib/callRecordingStore'
+import CallRecordingsList from './CallRecordingsList'
+import {
+  isNotificationsEnabled,
+  setNotificationsEnabled,
+  isSoundEnabled,
+  setSoundEnabled,
+  getNotificationPermission,
+  requestNotificationPermission,
+  sendTestNotification,
+} from '../../lib/notifications'
 import {
   signInWithGoogleDrive,
   getGoogleAccessToken,
@@ -54,10 +65,10 @@ function SettingRow({ icon, label, sub, right, onClick, danger }) {
   )
 }
 
-export default function SettingsPage({ onBack }) {
+export default function SettingsPage({ onBack, initialSection = null }) {
   const { user, profile, updateProfile, signOut, encryptionStatus, resetEncryptionKeys } = useAuth()
   const { messages, conversations, reinitializeAllConversationKeys } = useChat()
-  const [section, setSection] = useState(null)
+  const [section, setSection] = useState(initialSection)
   const [helpSubPage, setHelpSubPage] = useState(null) // null | 'faq' | 'contact' | 'privacy'
   const [resetting, setResetting] = useState(false)
   const [editName, setEditName] = useState(false)
@@ -69,7 +80,12 @@ export default function SettingsPage({ onBack }) {
 
   const [showPassphraseModal, setShowPassphraseModal] = useState(false)
   const [showQRLinkModal, setShowQRLinkModal] = useState(false)
+  const [qrLinkInitialMode, setQrLinkInitialMode] = useState('code')
   const [showAppLockModal, setShowAppLockModal] = useState(false)
+
+  useEffect(() => {
+    if (initialSection) setSection(initialSection)
+  }, [initialSection])
   const [appLockOn, setAppLockOn] = useState(() => isAppLockEnabled())
   const [showBlockedUsers, setShowBlockedUsers] = useState(false)
   const [blockedUsersList, setBlockedUsersList] = useState([])
@@ -341,11 +357,14 @@ export default function SettingsPage({ onBack }) {
     }
   }
 
-  const [notifs, setNotifs] = useState(profile?.notifications_enabled ?? true)
+  const [notifs, setNotifs] = useState(() => isNotificationsEnabled(user?.id, profile?.notifications_enabled ?? true))
+  const [notifSound, setNotifSound] = useState(() => isSoundEnabled(user?.id))
+  const [notifPerm, setNotifPerm] = useState(() => getNotificationPermission())
+  const [notifTestNotice, setNotifTestNotice] = useState('')
   const [privacyLastSeen, setPrivacyLastSeen] = useState(profile?.privacy_last_seen || 'everyone')
   const [privacyPhoto, setPrivacyPhoto] = useState(profile?.privacy_profile_photo || 'everyone')
-  const [allowVoiceRec, setAllowVoiceRec] = useState(profile?.allow_voice_recording ?? false)
-  const [allowVideoRec, setAllowVideoRec] = useState(profile?.allow_video_recording ?? false)
+  const [allowVoiceRec, setAllowVoiceRec] = useState(() => getLocalRecordingPref(user?.id, 'audio', profile?.allow_voice_recording ?? false))
+  const [allowVideoRec, setAllowVideoRec] = useState(() => getLocalRecordingPref(user?.id, 'video', profile?.allow_video_recording ?? false))
   const [currentTheme, setCurrentTheme] = useState(() => localStorage.getItem('wavechat_theme') || 'default')
   const [readReceipts, setReadReceipts] = useState(() => localStorage.getItem('wavechat_read_receipts') !== 'false')
   const [tickColor, setTickColor] = useState(() => localStorage.getItem('wavechat_tick_color') || '#00a884')
@@ -422,6 +441,7 @@ export default function SettingsPage({ onBack }) {
         <QRLinkModal
           user={user}
           profile={profile}
+          initialMode={qrLinkInitialMode}
           onClose={() => setShowQRLinkModal(false)}
         />
       )}
@@ -666,12 +686,45 @@ export default function SettingsPage({ onBack }) {
           {section === 'devices' && (
             <>
               <div className="settings-section">
-                <div className="settings-section-title">Device Pairing</div>
-                <div className="settings-row" onClick={() => setShowQRLinkModal(true)} style={{ cursor: 'pointer' }}>
+                <div className="settings-section-title">This Browser</div>
+                <div className="settings-row" style={{ cursor: 'default' }}>
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon" style={{ color: 'var(--online)' }}><Monitor size={18} /></div>
+                    <div>
+                      <div className="settings-row-label" style={{ fontWeight: 600 }}>{detectBrowserDeviceName()}</div>
+                      <div className="settings-row-sub">
+                        {user?.email ? `Signed in as ${user.email}` : 'Active primary session'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-title">Switch Browser / Pair Device</div>
+                <div
+                  className="settings-row"
+                  onClick={() => { setQrLinkInitialMode('code'); setShowQRLinkModal(true) }}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon" style={{ color: 'var(--accent)' }}><KeyRound size={18} /></div>
+                    <div>
+                      <div className="settings-row-label" style={{ fontWeight: 600 }}>Link via 8-Char Browser Code</div>
+                      <div className="settings-row-sub">Easiest way to move to Chrome, Edge, Firefox, or Brave</div>
+                    </div>
+                  </div>
+                  <ChevronRight size={16} color="var(--text-muted)" />
+                </div>
+                <div
+                  className="settings-row"
+                  onClick={() => { setQrLinkInitialMode('qr'); setShowQRLinkModal(true) }}
+                  style={{ cursor: 'pointer' }}
+                >
                   <div className="settings-row-left">
                     <div className="settings-row-icon" style={{ color: 'var(--accent)' }}><QrCode size={18} /></div>
                     <div>
-                      <div className="settings-row-label" style={{ fontWeight: 600 }}>Link a Device</div>
+                      <div className="settings-row-label" style={{ fontWeight: 600 }}>Link via QR Code</div>
                       <div className="settings-row-sub">Scan QR code to pair another phone or browser</div>
                     </div>
                   </div>
@@ -754,18 +807,19 @@ export default function SettingsPage({ onBack }) {
 
               {/* Recording Permissions */}
               <div className="settings-section">
-                <div className="settings-section-title">Recording Permissions</div>
+                <div className="settings-section-title">Call Recording (On-Device)</div>
                 <div className="settings-row">
                   <div className="settings-row-left">
                     <div className="settings-row-icon"><Mic size={16} /></div>
                     <div>
                       <div className="settings-row-label">Allow Voice Recording</div>
-                      <div className="settings-row-sub">Others can record voice calls with you</div>
+                      <div className="settings-row-sub">Enable recording on voice calls (saved privately on this device)</div>
                     </div>
                   </div>
                   <Toggle on={allowVoiceRec} onToggle={() => {
                     const val = !allowVoiceRec
                     setAllowVoiceRec(val)
+                    setLocalRecordingPref(user?.id, 'audio', val)
                     saveField('allow_voice_recording', val)
                   }} />
                 </div>
@@ -774,14 +828,25 @@ export default function SettingsPage({ onBack }) {
                     <div className="settings-row-icon"><VideoIcon size={16} /></div>
                     <div>
                       <div className="settings-row-label">Allow Video Recording</div>
-                      <div className="settings-row-sub">Others can record video calls with you</div>
+                      <div className="settings-row-sub">Enable recording on video calls (saved privately on this device)</div>
                     </div>
                   </div>
                   <Toggle on={allowVideoRec} onToggle={() => {
                     const val = !allowVideoRec
                     setAllowVideoRec(val)
+                    setLocalRecordingPref(user?.id, 'video', val)
                     saveField('allow_video_recording', val)
                   }} />
+                </div>
+                <div className="settings-row" style={{ cursor: 'pointer' }} onClick={() => setSection('voice')}>
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon"><Download size={16} /></div>
+                    <div>
+                      <div className="settings-row-label">Saved Call Recordings</div>
+                      <div className="settings-row-sub">Play, download or delete recordings stored on this device</div>
+                    </div>
+                  </div>
+                  <ChevronRight size={16} color="var(--text-muted)" />
                 </div>
               </div>
 
@@ -844,45 +909,188 @@ export default function SettingsPage({ onBack }) {
           {section === 'notifications' && (
             <div className="settings-section">
               <div className="settings-section-title">Notifications</div>
-              <div className="settings-row" onClick={() => { const val = !notifs; setNotifs(val); saveField('notifications_enabled', val) }}>
+              <div
+                className="settings-row"
+                onClick={() => {
+                  const val = !notifs
+                  setNotifs(val)
+                  setNotificationsEnabled(user?.id, val)
+                  saveField('notifications_enabled', val)
+                }}
+              >
                 <div className="settings-row-left">
                   <div className="settings-row-icon"><Bell size={16} /></div>
                   <div>
-                    <div className="settings-row-label">Push Notifications</div>
-                    <div className="settings-row-sub">Receive message alerts</div>
+                    <div className="settings-row-label">Message &amp; Call Alerts</div>
+                    <div className="settings-row-sub">Show alerts for incoming messages &amp; calls</div>
                   </div>
                 </div>
-                <Toggle on={notifs} onToggle={() => { const val = !notifs; setNotifs(val); saveField('notifications_enabled', val) }} />
+                <Toggle
+                  on={notifs}
+                  onToggle={() => {
+                    const val = !notifs
+                    setNotifs(val)
+                    setNotificationsEnabled(user?.id, val)
+                    saveField('notifications_enabled', val)
+                  }}
+                />
+              </div>
+
+              <div
+                className="settings-row"
+                onClick={() => {
+                  const val = !notifSound
+                  setNotifSound(val)
+                  setSoundEnabled(user?.id, val)
+                }}
+              >
+                <div className="settings-row-left">
+                  <div className="settings-row-icon"><Volume2 size={16} /></div>
+                  <div>
+                    <div className="settings-row-label">Message Sound</div>
+                    <div className="settings-row-sub">Play chime when a message arrives</div>
+                  </div>
+                </div>
+                <Toggle
+                  on={notifSound}
+                  onToggle={() => {
+                    const val = !notifSound
+                    setNotifSound(val)
+                    setSoundEnabled(user?.id, val)
+                  }}
+                />
+              </div>
+
+              <div className="settings-row" style={{ cursor: 'default' }}>
+                <div className="settings-row-left">
+                  <div className="settings-row-icon"><Smartphone size={16} /></div>
+                  <div>
+                    <div className="settings-row-label">Browser / System Alerts</div>
+                    <div className="settings-row-sub">
+                      {notifPerm === 'granted' && 'Allowed — alerts show even in background'}
+                      {notifPerm === 'denied' && 'Blocked — enable in browser site settings'}
+                      {notifPerm === 'default' && 'Not enabled yet — tap Enable for system alerts'}
+                      {notifPerm === 'unsupported' && 'Not supported in this browser (in-app alerts still work)'}
+                    </div>
+                  </div>
+                </div>
+                {notifPerm === 'default' && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ width: 'auto', padding: '7px 14px', fontSize: 12, marginTop: 0, flexShrink: 0 }}
+                    onClick={async () => {
+                      const res = await requestNotificationPermission()
+                      setNotifPerm(res)
+                      if (res === 'granted') {
+                        setNotifTestNotice('System notifications enabled!')
+                        setTimeout(() => setNotifTestNotice(''), 3500)
+                      }
+                    }}
+                  >
+                    Enable
+                  </button>
+                )}
+                {notifPerm === 'granted' && (
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--online)', flexShrink: 0 }}>On</span>
+                )}
+                {notifPerm === 'denied' && (
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--danger)', flexShrink: 0 }}>Blocked</span>
+                )}
+              </div>
+
+              <div style={{ padding: '12px 16px 6px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}
+                  onClick={() => {
+                    const systemSent = sendTestNotification(profile?.display_name || 'you')
+                    setNotifTestNotice(
+                      systemSent
+                        ? 'Test notification sent (in-app + browser)!'
+                        : 'In-app test alert sent! Enable browser alerts for background popups.'
+                    )
+                    setTimeout(() => setNotifTestNotice(''), 4000)
+                  }}
+                >
+                  <Bell size={15} />
+                  Send test notification
+                </button>
+                {notifTestNotice && (
+                  <div style={{ fontSize: 12, color: 'var(--online)', textAlign: 'center' }}>
+                    {notifTestNotice}
+                  </div>
+                )}
               </div>
             </div>
           )}
 
           {/* ── VIDEO & VOICE ── */}
           {section === 'voice' && (
-            <div className="settings-section">
-              <div className="settings-section-title">Camera & Microphone</div>
-              <div className="settings-row" style={{ cursor: 'default' }}>
-                <div className="settings-row-left">
-                  <div className="settings-row-icon"><Mic size={16} /></div>
-                  <div>
-                    <div className="settings-row-label">Microphone</div>
-                    <div className="settings-row-sub">Used for voice and video calls</div>
+            <>
+              <div className="settings-section">
+                <div className="settings-section-title">Camera & Microphone</div>
+                <div className="settings-row" style={{ cursor: 'default' }}>
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon"><Mic size={16} /></div>
+                    <div>
+                      <div className="settings-row-label">Microphone</div>
+                      <div className="settings-row-sub">Used for voice and video calls</div>
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div className="settings-row" style={{ cursor: 'default' }}>
-                <div className="settings-row-left">
-                  <div className="settings-row-icon"><VideoIcon size={16} /></div>
-                  <div>
-                    <div className="settings-row-label">Camera</div>
-                    <div className="settings-row-sub">Used for video calls</div>
+                <div className="settings-row" style={{ cursor: 'default' }}>
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon"><VideoIcon size={16} /></div>
+                    <div>
+                      <div className="settings-row-label">Camera</div>
+                      <div className="settings-row-sub">Used for video calls</div>
+                    </div>
                   </div>
                 </div>
+                <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--text-muted)' }}>
+                  Allow microphone and camera access in browser settings for calls to work.
+                </div>
               </div>
-              <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--text-muted)' }}>
-                Allow microphone and camera access in browser settings for calls to work.
+
+              <div className="settings-section">
+                <div className="settings-section-title">Saved Call Recordings</div>
+                <div className="settings-row">
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon"><Mic size={16} /></div>
+                    <div>
+                      <div className="settings-row-label">Voice Call Recording</div>
+                      <div className="settings-row-sub">{allowVoiceRec ? 'Enabled — saved on this device' : 'Off'}</div>
+                    </div>
+                  </div>
+                  <Toggle on={allowVoiceRec} onToggle={() => {
+                    const val = !allowVoiceRec
+                    setAllowVoiceRec(val)
+                    setLocalRecordingPref(user?.id, 'audio', val)
+                    saveField('allow_voice_recording', val)
+                  }} />
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-left">
+                    <div className="settings-row-icon"><VideoIcon size={16} /></div>
+                    <div>
+                      <div className="settings-row-label">Video Call Recording</div>
+                      <div className="settings-row-sub">{allowVideoRec ? 'Enabled — saved on this device' : 'Off'}</div>
+                    </div>
+                  </div>
+                  <Toggle on={allowVideoRec} onToggle={() => {
+                    const val = !allowVideoRec
+                    setAllowVideoRec(val)
+                    setLocalRecordingPref(user?.id, 'video', val)
+                    saveField('allow_video_recording', val)
+                  }} />
+                </div>
+                <div style={{ padding: '4px 12px 12px' }}>
+                  <CallRecordingsList userId={user?.id} compact />
+                </div>
               </div>
-            </div>
+            </>
           )}
 
           {/* ── KEYBOARD SHORTCUTS ── */}

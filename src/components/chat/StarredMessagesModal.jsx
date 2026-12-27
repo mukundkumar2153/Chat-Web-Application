@@ -5,6 +5,7 @@ import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
 import { decryptText } from '../../lib/crypto'
 import { getConversationKey } from '../../lib/encryption'
+import { getStarredIds } from '../../lib/starredMessages'
 import Avatar from '../ui/Avatar'
 import { format } from 'date-fns'
 
@@ -21,6 +22,12 @@ export default function StarredMessagesModal({ onClose }) {
   async function fetchStarred() {
     if (!user?.id) return
     setLoading(true)
+    const starredIds = getStarredIds(user.id)
+    if (starredIds.length === 0) {
+      setMessages([])
+      setLoading(false)
+      return
+    }
     const { data } = await supabase
       .from('messages')
       .select(`
@@ -30,7 +37,7 @@ export default function StarredMessagesModal({ onClose }) {
           conversation_members!inner(user_id)
         )
       `)
-      .contains('starred_by', [user.id])
+      .in('id', starredIds)
       .is('deleted_at', null)
       .order('created_at', { ascending: false })
       .limit(50)

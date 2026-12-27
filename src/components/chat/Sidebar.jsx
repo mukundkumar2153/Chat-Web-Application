@@ -1,10 +1,13 @@
 import { useState, useRef, useEffect } from 'react'
-import { Waves, Search, MoreVertical, Edit, MessageSquare, CircleDashed, Phone, Settings, Pin, BellOff, Trash2, Plus, X, Star, CheckCheck, LogOut, Users, Video, PhoneIncoming, PhoneMissed, PhoneOutgoing } from 'lucide-react'
+import { Waves, Search, MoreVertical, Edit, MessageSquare, CircleDashed, Phone, Settings, Pin, BellOff, Trash2, Plus, X, Star, CheckCheck, LogOut, Users, Video, ArrowDownLeft, ArrowUpRight, Laptop, Disc } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { useChat } from '../../context/ChatContext'
 import { useCall } from '../../context/CallContext'
 import { supabase } from '../../lib/supabase'
+import { listRecordings, RECORDINGS_CHANGED_EVENT } from '../../lib/callRecordingStore'
 import Avatar from '../ui/Avatar'
+import StatusTab from './StatusTab'
+import CallRecordingsList from './CallRecordingsList'
 import { format, isToday, isYesterday } from 'date-fns'
 
 function formatTime(dateStr) {
@@ -13,6 +16,15 @@ function formatTime(dateStr) {
   if (isToday(date)) return format(date, 'HH:mm')
   if (isYesterday(date)) return 'Yesterday'
   return format(date, 'dd/MM/yy')
+}
+
+function formatCallDateTime(dateStr) {
+  if (!dateStr) return ''
+  const date = new Date(dateStr)
+  if (isNaN(date.getTime())) return ''
+  if (isToday(date)) return `Today, ${format(date, 'HH:mm')}`
+  if (isYesterday(date)) return `Yesterday, ${format(date, 'HH:mm')}`
+  return format(date, 'dd/MM/yy, HH:mm')
 }
 
 function getPreview(msg) {
@@ -32,7 +44,7 @@ function formatDuration(sec) {
   return m > 0 ? `${m}m ${s}s` : `${s}s`
 }
 
-export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup, onOpenSettings, onOpenStarred }) {
+export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup, onOpenSettings, onOpenLinkedDevices, onOpenStarred }) {
   const { user, profile, signOut } = useAuth()
   const { conversations, activeConversation, setActiveConversation, searchQuery, setSearchQuery, togglePinConversation, mutedConvIds, toggleMuteConversation, fetchConversations, markAllAsRead, deleteConversations, onlineUsers } = useChat()
   const { startCall } = useCall()
@@ -40,55 +52,46 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
   const [headerMenu, setHeaderMenu] = useState(false)
   const [callHistory, setCallHistory] = useState([])
   const [loadingCalls, setLoadingCalls] = useState(false)
+  const [callsSubTab, setCallsSubTab] = useState('history') // 'history' | 'recordings'
+  const [recordingsCount, setRecordingsCount] = useState(0)
+  const [openCallMenuId, setOpenCallMenuId] = useState(null)
   const [sidebarError, setSidebarError] = useState('')
-  const [statusTextInput, setStatusTextInput] = useState('')
-  const [statuses, setStatuses] = useState([])
   const contextMenuRef = useRef()
   const headerMenuRef = useRef()
-
-  // Load 24h device-local status updates
-  useEffect(() => {
-    if (!user?.id) { setStatuses([]); return }
-    try {
-      const raw = JSON.parse(localStorage.getItem(`wavechat_statuses_${user.id}`) || '[]')
-      const cutoff = Date.now() - 24 * 60 * 60 * 1000
-      const fresh = Array.isArray(raw) ? raw.filter(s => s?.createdAt && s.createdAt >= cutoff) : []
-      setStatuses(fresh)
-    } catch {
-      setStatuses([])
-    }
-  }, [user?.id])
-
-  function handlePostStatus(e) {
-    e.preventDefault()
-    const trimmed = statusTextInput.trim()
-    if (!trimmed || !user?.id) return
-    const next = [{ id: `st_${Date.now()}`, text: trimmed, createdAt: Date.now() }, ...statuses]
-    setStatuses(next)
-    setStatusTextInput('')
-    try { localStorage.setItem(`wavechat_statuses_${user.id}`, JSON.stringify(next)) } catch {}
-  }
-
-  function handleDeleteStatus(id) {
-    const next = statuses.filter(s => s.id !== id)
-    setStatuses(next)
-    if (user?.id) {
-      try { localStorage.setItem(`wavechat_statuses_${user.id}`, JSON.stringify(next)) } catch {}
-    }
-  }
 
   useEffect(() => {
     const handler = (e) => {
       if (contextMenuRef.current && !contextMenuRef.current.contains(e.target)) setContextMenu(null)
       if (headerMenuRef.current && !headerMenuRef.current.contains(e.target)) setHeaderMenu(false)
+      if (!e.target.closest?.('.call-log-menu-wrap')) setOpenCallMenuId(null)
     }
     document.addEventListener('pointerdown', handler)
     return () => document.removeEventListener('pointerdown', handler)
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'calls') fetchCallHistory()
-  }, [activeTab])
+    if (activeTab === 'calls') {
+      fetchCallHistory()
+      refreshRecordingsCount()
+    }
+  }, [activeTab, user?.id])
+
+  useEffect(() => {
+    if (!user?.id) return
+    const onChanged = () => refreshRecordingsCount()
+    window.addEventListener(RECORDINGS_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(RECORDINGS_CHANGED_EVENT, onChanged)
+  }, [user?.id])
+
+  async function refreshRecordingsCount() {
+    if (!user?.id) { setRecordingsCount(0); return }
+    try {
+      const list = await listRecordings(user.id)
+      setRecordingsCount(list.length)
+    } catch {
+      setRecordingsCount(0)
+    }
+  }
 
   async function fetchCallHistory() {
     if (!user) return
@@ -194,6 +197,9 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
                     <Trash2 size={15} /> Clear call history
                   </div>
                 )}
+                <div className="dropdown-item" onClick={() => { onOpenLinkedDevices?.(); setHeaderMenu(false) }}>
+                  <Laptop size={15} /> Linked devices
+                </div>
                 <div className="dropdown-item" onClick={() => { onOpenSettings(); setHeaderMenu(false) }}>
                   <Settings size={15} /> Settings
                 </div>
@@ -208,12 +214,18 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
       </div>
 
       {/* Nav Tabs */}
-      <div className="nav-tabs">
+      <div className="nav-tabs" role="tablist">
         {tabs.map(tab => (
-          <div key={tab.id} className={`nav-tab ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => setActiveTab(tab.id)}>
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            className={`nav-tab ${activeTab === tab.id ? 'active' : ''}`}
+            onClick={() => setActiveTab(tab.id)}
+          >
             <tab.icon size={18} /><span>{tab.label}</span>
-          </div>
+          </button>
         ))}
       </div>
 
@@ -224,14 +236,14 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
             <Search size={15} color="var(--text-muted)" />
             <input placeholder="Search chats or messages..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
             {searchQuery && (
-              <button className="icon-btn" style={{ width: 20, height: 20 }} onClick={() => setSearchQuery('')}><X size={14} /></button>
+              <button type="button" className="icon-btn" style={{ width: 28, height: 28, minWidth: 28, minHeight: 28 }} onClick={() => setSearchQuery('')} title="Clear search"><X size={15} /></button>
             )}
           </div>
         </div>
       )}
 
       {/* Content */}
-      <div className="chat-list" style={{ position: 'relative' }}>
+      <div className="chat-list" style={{ position: 'relative', paddingBottom: (activeTab === 'chats' || activeTab === 'calls') ? 84 : 16 }}>
         {sidebarError && (
           <div style={{
             margin: '8px 12px', padding: '8px 10px', borderRadius: 8,
@@ -239,7 +251,7 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
             fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center',
           }}>
             <span>{sidebarError}</span>
-            <button className="icon-btn" style={{ width: 20, height: 20 }} onClick={() => setSidebarError('')}><X size={12} /></button>
+            <button type="button" className="icon-btn" style={{ width: 28, height: 28, minWidth: 28, minHeight: 28 }} onClick={() => setSidebarError('')} title="Dismiss"><X size={14} /></button>
           </div>
         )}
 
@@ -285,138 +297,186 @@ export default function Sidebar({ activeTab, setActiveTab, onNewChat, onNewGroup
                 </div>
               )
             })}
-            <div className="fab" onClick={onNewChat} title="New chat"><Plus size={22} /></div>
           </>
         )}
 
         {/* ── STATUS TAB ── */}
         {activeTab === 'status' && (
-          <div style={{ padding: '16px 14px', display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <Avatar src={profile?.avatar_url} name={profile?.display_name} size={12} />
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>My status</div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Updates expire after 24 hours (saved on this device)</div>
-              </div>
-            </div>
-            <form onSubmit={handlePostStatus} style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="form-input"
-                placeholder="Share a quick status update..."
-                value={statusTextInput}
-                onChange={e => setStatusTextInput(e.target.value)}
-                maxLength={140}
-                style={{ flex: 1, fontSize: 13, padding: '8px 10px' }}
-              />
+          <StatusTab profile={profile} wavechatUserId={user?.id || ''} />
+        )}
+
+        {/* ── CALLS TAB (WhatsApp-style) ── */}
+        {activeTab === 'calls' && (
+          <div className="calls-tab-root">
+            <div className="calls-subnav" role="tablist">
               <button
-                type="submit"
-                className="primary-btn"
-                disabled={!statusTextInput.trim()}
-                style={{ width: 'auto', padding: '8px 14px', fontSize: 12 }}
+                type="button"
+                role="tab"
+                aria-selected={callsSubTab === 'history'}
+                className={`calls-subnav-btn${callsSubTab === 'history' ? ' active' : ''}`}
+                onClick={() => setCallsSubTab('history')}
               >
-                Post
+                <Phone size={14} />
+                <span>Recent</span>
               </button>
-            </form>
-            {statuses.length === 0 ? (
-              <div className="empty-state" style={{ paddingTop: 24 }}>
-                <div className="empty-state-icon"><CircleDashed size={28} /></div>
-                <div className="empty-state-title">No status updates</div>
-                <div className="empty-state-sub">Post a short note above to keep track of your day</div>
-              </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={callsSubTab === 'recordings'}
+                className={`calls-subnav-btn${callsSubTab === 'recordings' ? ' active' : ''}`}
+                onClick={() => setCallsSubTab('recordings')}
+              >
+                <Disc size={14} />
+                <span>Recordings</span>
+                {recordingsCount > 0 && (
+                  <span className="calls-subnav-badge">{recordingsCount > 99 ? '99+' : recordingsCount}</span>
+                )}
+              </button>
+            </div>
+
+            {callsSubTab === 'recordings' ? (
+              <CallRecordingsList userId={user?.id} />
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {statuses.map(st => (
-                  <div key={st.id} style={{
-                    padding: '10px 12px', borderRadius: 10,
-                    background: 'var(--bg-elevated)', border: '1px solid var(--border)',
-                    display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8,
-                  }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 13, color: 'var(--text-primary)', wordBreak: 'break-word' }}>{st.text}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>{formatTime(new Date(st.createdAt).toISOString())}</div>
-                    </div>
-                    <button className="icon-btn" style={{ width: 24, height: 24, color: 'var(--danger)' }} onClick={() => handleDeleteStatus(st.id)} title="Delete status">
-                      <Trash2 size={13} />
-                    </button>
+              <>
+                {loadingCalls && (
+                  <div style={{ display: 'flex', justifyContent: 'center', padding: 40 }}>
+                    <div className="spinner" />
                   </div>
-                ))}
-              </div>
+                )}
+
+                {!loadingCalls && callHistory.length === 0 && (
+                  <div className="empty-state" style={{ paddingTop: '56px' }}>
+                    <div className="empty-state-icon"><Phone size={32} /></div>
+                    <div className="empty-state-title">No recent calls</div>
+                    <div className="empty-state-sub">Start a voice or video call from any chat</div>
+                  </div>
+                )}
+
+                {!loadingCalls && callHistory.length > 0 && (
+                  <>
+                    <div className="calls-section-header">
+                      <span>Recent</span>
+                      <button
+                        type="button"
+                        className="calls-clear-link"
+                        onClick={clearAllCallHistory}
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                    {callHistory.map(call => {
+                      const isOutgoing = call.caller_id === user.id
+                      const other = isOutgoing ? call.receiver : call.caller
+                      const isMissed = call.status === 'missed'
+                      const isDeclined = call.status === 'declined'
+                      const isMissedIncoming = isMissed && !isOutgoing
+                      const isVideo = call.call_type === 'video'
+                      const durationLabel = call.status === 'completed' ? formatDuration(call.duration_seconds) : ''
+                      const statusText = isMissed
+                        ? 'Missed'
+                        : isDeclined
+                          ? 'Declined'
+                          : durationLabel || (call.status || '')
+
+                      const startThisCall = (typeOverride) => {
+                        const conv = conversations.find(c => c.id === call.conversation_id)
+                        if (conv && other) {
+                          startCall(other, call.conversation_id, typeOverride || call.call_type)
+                        } else if (other && call.conversation_id) {
+                          startCall(other, call.conversation_id, typeOverride || call.call_type)
+                        }
+                        setOpenCallMenuId(null)
+                      }
+
+                      return (
+                        <div key={call.id} className="call-log-row">
+                          <Avatar src={other?.avatar_url} name={other?.display_name} size={12} />
+                          <div className="call-log-info">
+                            <div className={`call-log-name${isMissedIncoming ? ' missed' : ''}`}>
+                              {other?.display_name || 'Unknown'}
+                            </div>
+                            <div className="call-log-meta">
+                              {isOutgoing
+                                ? <ArrowUpRight size={14} className="call-dir-icon out" />
+                                : <ArrowDownLeft size={14} className={`call-dir-icon${isMissedIncoming || isDeclined ? ' missed' : ' in'}`} />
+                              }
+                              <span className="call-log-meta-text">
+                                {formatCallDateTime(call.created_at)}
+                                {statusText ? ` · ${statusText}` : ''}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="call-log-actions">
+                            <button
+                              type="button"
+                              className="call-log-callback-btn"
+                              title={isVideo ? 'Video call' : 'Voice call'}
+                              aria-label={isVideo ? `Video call ${other?.display_name || ''}` : `Voice call ${other?.display_name || ''}`}
+                              onClick={() => startThisCall(call.call_type)}
+                            >
+                              {isVideo ? <Video size={20} /> : <Phone size={19} />}
+                            </button>
+
+                            <div className="call-log-menu-wrap">
+                              <button
+                                type="button"
+                                className="call-log-more-btn"
+                                title="More options"
+                                aria-label="Call options"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setOpenCallMenuId(prev => prev === call.id ? null : call.id)
+                                }}
+                              >
+                                <MoreVertical size={17} />
+                              </button>
+                              {openCallMenuId === call.id && (
+                                <div className="dropdown call-log-dropdown">
+                                  <button type="button" className="dropdown-item" onClick={() => startThisCall('audio')}>
+                                    <Phone size={14} /> Voice call
+                                  </button>
+                                  <button type="button" className="dropdown-item" onClick={() => startThisCall('video')}>
+                                    <Video size={14} /> Video call
+                                  </button>
+                                  <div style={{ height: 1, background: 'var(--border)', margin: '4px 0' }} />
+                                  <button
+                                    type="button"
+                                    className="dropdown-item danger"
+                                    onClick={() => {
+                                      setOpenCallMenuId(null)
+                                      deleteCallRecord(call.id)
+                                    }}
+                                  >
+                                    <Trash2 size={14} /> Delete call
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </>
+                )}
+              </>
             )}
           </div>
         )}
-
-        {/* ── CALLS TAB ── */}
-        {activeTab === 'calls' && (
-          <>
-            {loadingCalls && (
-              <div style={{ display: 'flex', justifyContent: 'center', padding: 40 }}>
-                <div className="spinner" />
-              </div>
-            )}
-            {!loadingCalls && callHistory.length === 0 && (
-              <div className="empty-state" style={{ paddingTop: '60px' }}>
-                <div className="empty-state-icon"><Phone size={32} /></div>
-                <div className="empty-state-title">No recent calls</div>
-                <div className="empty-state-sub">Call history will appear here</div>
-              </div>
-            )}
-            {!loadingCalls && callHistory.map(call => {
-              const isOutgoing = call.caller_id === user.id
-              const other = isOutgoing ? call.receiver : call.caller
-              const isMissed = call.status === 'missed'
-              const isDeclined = call.status === 'declined'
-
-              return (
-                <div key={call.id} className="chat-item" style={{ alignItems: 'center' }}>
-                  <Avatar src={other?.avatar_url} name={other?.display_name} size={12} />
-                  <div className="chat-item-info">
-                    <div className="chat-item-top">
-                      <span className="chat-item-name" style={{ color: isMissed && !isOutgoing ? 'var(--danger)' : 'var(--text-primary)' }}>
-                        {other?.display_name || 'Unknown'}
-                      </span>
-                      <span className="chat-item-time">{formatTime(call.created_at)}</span>
-                    </div>
-                    <div className="chat-item-bottom" style={{ gap: 6 }}>
-                      {/* Direction icon */}
-                      {isOutgoing
-                        ? <PhoneOutgoing size={13} color="var(--accent)" />
-                        : isMissed
-                          ? <PhoneMissed size={13} color="var(--danger)" />
-                          : <PhoneIncoming size={13} color="var(--online)" />
-                      }
-                      <span className="chat-item-preview" style={{ color: isMissed && !isOutgoing ? 'var(--danger)' : undefined }}>
-                        {call.call_type === 'video' ? '📹' : '📞'}
-                        {' '}
-                        {isMissed ? 'Missed' : isDeclined ? 'Declined' : call.status === 'completed' ? formatDuration(call.duration_seconds) : call.status}
-                      </span>
-                    </div>
-                  </div>
-                  {/* Action buttons */}
-                  <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                    <button
-                      className="icon-btn"
-                      title={`${call.call_type} call`}
-                      onClick={() => {
-                        const conv = conversations.find(c => c.id === call.conversation_id)
-                        if (conv && other) startCall(other, call.conversation_id, call.call_type)
-                      }}
-                    >
-                      {call.call_type === 'video' ? <Video size={16} color="var(--accent)" /> : <Phone size={16} color="var(--accent)" />}
-                    </button>
-                    <button
-                      className="icon-btn"
-                      title="Delete"
-                      onClick={() => deleteCallRecord(call.id)}
-                    >
-                      <Trash2 size={15} color="var(--danger)" />
-                    </button>
-                  </div>
-                </div>
-              )
-            })}
-          </>
-        )}
       </div>
+
+      {/* Pinned FAB (Chats: New chat, Calls: Start call) */}
+      {(activeTab === 'chats' || (activeTab === 'calls' && callsSubTab === 'history')) && (
+        <button
+          type="button"
+          className="fab"
+          onClick={onNewChat}
+          title={activeTab === 'calls' ? 'New call' : 'New chat'}
+          aria-label={activeTab === 'calls' ? 'New call' : 'New chat'}
+        >
+          {activeTab === 'calls' ? <Phone size={22} /> : <Plus size={24} />}
+        </button>
+      )}
 
       {/* Right-click context menu */}
       {contextMenu && (

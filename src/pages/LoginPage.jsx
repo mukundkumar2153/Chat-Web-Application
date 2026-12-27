@@ -290,8 +290,11 @@ export default function LoginPage() {
               }}
             >
               <QrCode size={16} color="var(--accent)" />
-              Link Device via QR Code
+              Switch Browser / Link Device
             </button>
+            <div style={{ textAlign: 'center', marginTop: 6, fontSize: 11, color: 'var(--text-muted)' }}>
+              Use your Email ID &amp; 8-char code or QR from your old browser
+            </div>
             <div style={{ textAlign: 'center', marginTop: 16, fontSize: 13, color: 'var(--text-muted)' }}>
               Don't have an account?{' '}
               <button type="button" onClick={() => { setStep('register'); setError('') }}
@@ -463,6 +466,8 @@ export default function LoginPage() {
       {showQRScan && (
         <QRScanModal
           needsSession={true}
+          initialMode={initialQrUrl ? 'qr' : 'code'}
+          initialEmail={email}
           initialQrData={initialQrUrl}
           onClose={() => {
             setShowQRScan(false)

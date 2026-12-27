@@ -186,7 +186,7 @@ function EncryptionKeyMissingBanner({ userId, isDeviceKeyMissing, onReset, onRei
             fontSize: 12, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6
           }}
         >
-          <Camera size={14} /> Scan QR Code
+          <Camera size={14} /> Link via Code / QR
         </button>
 
         <button
@@ -229,6 +229,7 @@ function EncryptionKeyMissingBanner({ userId, isDeviceKeyMissing, onReset, onRei
 
       {showQRScanModal && (
         <QRScanModal
+          initialMode="code"
           onClose={() => setShowQRScanModal(false)}
           onSuccess={() => window.location.reload()}
         />
@@ -306,12 +307,18 @@ function MessageBubble({ msg, isOut, onReply, onForward, onDelete, onReact, onTo
         <Avatar src={msg.profiles?.avatar_url} name={msg.profiles?.display_name} size={10} />
       )}
 
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: isOut ? 'flex-end' : 'flex-start', flex: 1 }}>
+      <div
+        className="msg-bubble-col"
+        style={{ alignItems: isOut ? 'flex-end' : 'flex-start' }}
+        onClick={() => {
+          if (showActions) setShowActions(false)
+        }}
+      >
         {!isDeleted && (
-          <div className="message-actions" style={{ opacity: showActions ? 1 : 0 }}>
+          <div className={`message-actions ${showActions ? 'open' : ''}`} onClick={e => e.stopPropagation()}>
             <div style={{ position: 'relative' }}>
-              <button className="action-btn" onClick={() => setShowEmojiQuick(p => !p)} title="React">
-                <Smile size={13} />
+              <button type="button" className="action-btn" onClick={() => setShowEmojiQuick(p => !p)} title="React">
+                <Smile size={15} />
               </button>
               {showEmojiQuick && (
                 <div style={{
@@ -329,16 +336,16 @@ function MessageBubble({ msg, isOut, onReply, onForward, onDelete, onReact, onTo
                 </div>
               )}
             </div>
-            <button className="action-btn" onClick={() => onReply(msg)} title="Reply"><Reply size={13} /></button>
-            <button className="action-btn" onClick={() => onToggleStar(msg)} title={isStarred ? 'Unstar' : 'Star'}>
-              <Star size={13} fill={isStarred ? 'var(--warning)' : 'none'} color={isStarred ? 'var(--warning)' : undefined} />
+            <button type="button" className="action-btn" onClick={() => { onReply(msg); setShowActions(false) }} title="Reply"><Reply size={15} /></button>
+            <button type="button" className="action-btn" onClick={() => { onToggleStar(msg); setShowActions(false) }} title={isStarred ? 'Unstar' : 'Star'}>
+              <Star size={15} fill={isStarred ? 'var(--warning)' : 'none'} color={isStarred ? 'var(--warning)' : undefined} />
             </button>
             {!isMedia && (
-              <button className="action-btn" onClick={() => onForward?.(msg)} title="Forward"><Forward size={13} /></button>
+              <button type="button" className="action-btn" onClick={() => { onForward?.(msg); setShowActions(false) }} title="Forward"><Forward size={15} /></button>
             )}
             {isOut && (
-              <button className="action-btn" style={{ color: 'var(--danger)' }} onClick={() => onDelete(msg.id)} title="Delete">
-                <Trash2 size={13} />
+              <button type="button" className="action-btn" style={{ color: 'var(--danger)' }} onClick={() => { onDelete(msg.id); setShowActions(false) }} title="Delete">
+                <Trash2 size={15} />
               </button>
             )}
           </div>
@@ -386,7 +393,7 @@ function MessageBubble({ msg, isOut, onReply, onForward, onDelete, onReact, onTo
         )}
       </div>
 
-      {isOut && <div style={{ width: 40 }} />}
+      {isOut && <div className="msg-out-spacer" />}
     </div>
   )
 }
@@ -455,9 +462,10 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
     return () => { if (recordStreamRef.current) recordStreamRef.current.getTracks().forEach(t => t.stop()) }
   }, [])
 
-  // Close emoji / attach menu on tap outside (works on mobile too)
+  // Close emoji / attach menu on tap outside (works cleanly on mobile too)
   useEffect(() => {
     function handleOutside(e) {
+      if (e.target.closest?.('.input-actions-left')) return
       const emojiWrap = document.querySelector('.emoji-picker-wrap')
       const attachMenuEl = document.querySelector('.attach-menu')
       if (emojiWrap && !emojiWrap.contains(e.target)) setShowEmoji(false)
@@ -667,7 +675,7 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
         <button className="icon-btn mobile-back-btn" onClick={onBack} title="Back to chats">
           <ArrowLeft size={20} />
         </button>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={() => onOpenContactInfo?.(conv)}>
+        <div className="mobile-compact-avatar" style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={() => onOpenContactInfo?.(conv)}>
           <Avatar src={convAvatar} name={convName} size={12} showOnline={!conv.is_group} isOnline={isOnline} />
           <div className="chat-header-info">
             <div className="chat-header-name">{convName}</div>
@@ -687,15 +695,15 @@ export default function ChatWindow({ onBack, onOpenContactInfo, searchOpen, setS
             </div>
           </div>
         </div>
-        <div style={{ display: 'flex', gap: '4px' }}>
+        <div className="chat-header-actions">
           {!conv.is_group && (
             <>
-              <button className="icon-btn" title="Voice call" onClick={() => startCall(otherUser, conv.id, 'audio')}><Phone size={18} /></button>
-              <button className="icon-btn" title="Video call" onClick={() => startCall(otherUser, conv.id, 'video')}><Video size={18} /></button>
+              <button type="button" className="icon-btn" title="Voice call" onClick={() => startCall(otherUser, conv.id, 'audio')}><Phone size={18} /></button>
+              <button type="button" className="icon-btn" title="Video call" onClick={() => startCall(otherUser, conv.id, 'video')}><Video size={18} /></button>
             </>
           )}
-          <button className="icon-btn" title="Search in chat" onClick={() => setShowSearch(p => !p)} style={{ color: showSearch ? 'var(--accent)' : undefined }}><Search size={18} /></button>
-          <button className="icon-btn" onClick={() => onOpenContactInfo?.(conv)}><MoreVertical size={18} /></button>
+          <button type="button" className="icon-btn" title="Search in chat" onClick={() => setShowSearch(p => !p)} style={{ color: showSearch ? 'var(--accent)' : undefined }}><Search size={18} /></button>
+          <button type="button" className="icon-btn" title="Chat info" onClick={() => onOpenContactInfo?.(conv)}><MoreVertical size={18} /></button>
         </div>
       </div>
 

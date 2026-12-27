@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "Status": {
+      "title": "Status",
+      "description": "A 24-hour WhatsApp-style text or photo status update shared across signed-in users.",
+      "type": "object",
+      "properties": {
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the status author."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Public display name shown in the status ring and viewer."
+        },
+        "authorAvatar": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Public avatar URL or empty string."
+        },
+        "wavechatUserId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional WaveChat profile identifier."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["text", "image"],
+          "description": "Whether this status is a colored text story or compressed photo story."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Status message body or photo caption."
+        },
+        "bgColor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Background gradient/color CSS string."
+        },
+        "fontStyle": {
+          "type": "string",
+          "enum": ["sans", "serif", "mono", "bold"],
+          "description": "Font style preset for text status."
+        },
+        "imageData": {
+          "type": "string",
+          "maxLength": 350000,
+          "description": "Compressed JPEG data URL for image statuses (empty for text statuses)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Expiry timestamp (24 hours after creation)."
+        },
+        "viewerCount": {
+          "type": "integer",
+          "description": "Atomic counter of unique viewers."
+        },
+        "likeCount": {
+          "type": "integer",
+          "description": "Atomic counter of unique likes."
+        }
+      },
+      "required": [
+        "authorUid",
+        "authorName",
+        "authorAvatar",
+        "wavechatUserId",
+        "type",
+        "text",
+        "bgColor",
+        "fontStyle",
+        "imageData",
+        "createdAt",
+        "expiresAt",
+        "viewerCount",
+        "likeCount"
+      ]
+    },
+    "StatusView": {
+      "title": "StatusView",
+      "description": "Record that a user viewed a specific status update.",
+      "type": "object",
+      "properties": {
+        "viewerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "viewerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "viewerAvatar": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "viewedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["viewerUid", "viewerName", "viewerAvatar", "viewedAt"]
+    },
+    "StatusLike": {
+      "title": "StatusLike",
+      "description": "Record that a user reacted with a heart on a status update.",
+      "type": "object",
+      "properties": {
+        "likerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "likerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "likedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["likerUid", "likerName", "likedAt"]
+    }
+  },
+  "firestore": {
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/Status" },
+      "description": "Active 24-hour WhatsApp-style status updates (no PII stored)."
+    },
+    "/statuses/{statusId}/views/{viewerUid}": {
+      "schema": { "$ref": "#/entities/StatusView" },
+      "description": "Per-user view receipts readable by the viewer and the status author."
+    },
+    "/statuses/{statusId}/likes/{likerUid}": {
+      "schema": { "$ref": "#/entities/StatusLike" },
+      "description": "Per-user heart reactions on a status update."
+    }
+  }
+}
